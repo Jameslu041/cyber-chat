@@ -1,0 +1,39 @@
+FROM node:22-alpine AS builder
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@9.9.0 --activate
+
+COPY package.json pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/protocol/package.json packages/protocol/
+COPY packages/core/package.json packages/core/
+COPY apps/relay/package.json apps/relay/
+
+RUN pnpm install --filter @cyber-chat/relay... --frozen-lockfile=false
+
+COPY packages/protocol packages/protocol
+COPY packages/core packages/core
+COPY apps/relay apps/relay
+
+RUN pnpm --filter @cyber-chat/protocol build \
+ && pnpm --filter @cyber-chat/core build \
+ && pnpm --filter @cyber-chat/relay build
+
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=8787
+ENV DB_PATH=/data/relay.db
+
+COPY --from=builder /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages/protocol/package.json ./packages/protocol/
+COPY --from=builder /app/packages/protocol/dist ./packages/protocol/dist
+COPY --from=builder /app/packages/core/package.json ./packages/core/
+COPY --from=builder /app/packages/core/dist ./packages/core/dist
+COPY --from=builder /app/apps/relay/package.json ./apps/relay/
+COPY --from=builder /app/apps/relay/dist ./apps/relay/dist
+COPY --from=builder /app/apps/relay/node_modules ./apps/relay/node_modules
+
+EXPOSE 8787
+VOLUME ["/data"]
+CMD ["node", "apps/relay/dist/index.js"]

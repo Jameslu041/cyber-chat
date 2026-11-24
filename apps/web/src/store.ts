@@ -1,0 +1,405 @@
+import { create } from "zustand";
+import type {
+  DaemonToUiMessage,
+  DetectedCli,
+  LocalApprovalRequest,
+  LocalMountedAgent,
+  PrivateDmMessage,
+  PrivateEscalationRequest,
+  RelayToDaemonMessage,
+  RoomSnapshot,
+  UiToDaemonMessage,
+} from "@cyber-chat/protocol";
+
+export interface ToastItem {
+  id: string;
+  level: "info" | "success" | "warning" | "error";
+  message: string;
+}
+
+export type ActiveChannel =
+  | { kind: "room" }
+  | { kind: "dm"; agentId: string };
+
+interface CyberChatState {
+  daemonConnected: boolean;
+  daemonError: string | null;
+  memberId: string;
+  publicKeyB64: string;
+  displayName: string;
+  defaultRelayUrl: string;
+  relayUrl: string | null;
+  relayStatus: "disconnected" | "connecting" | "connected" | "error";
+  detectedClis: DetectedCli[];
+  room: RoomSnapshot | null;
+  mountedAgents: LocalMountedAgent[];
+  pendingApprovals: LocalApprovalRequest[];
+  pendingEscalations: PrivateEscalationRequest[];
+  dmMessagesByAgent: Record<string, PrivateDmMessage[]>;
+  dmStreamingByAgent: Record<string, { messageId: string; text: string } | null>;
+  activeChannel: ActiveChannel;
+  toasts: ToastItem[];
+  controlNotices: Array<{ id: string; text: string; accepted: boolean; ts: number }>;
+
+  connectDaemon: () => void;
+  send: (msg: UiToDaemonMessage) => void;
+  setActiveChannel: (channel: ActiveChannel) => void;
+  dismissToast: (id: string) => void;
+}
+
+let socket: WebSocket | null = null;
+let reconnectTimer: number | null = null;
+
+function applyRelayEvent(room: RoomSnapshot | null, event: RelayToDaemonMessage): RoomSnapshot | null {
+  if (event.type === "room.snapshot") {
+    return event.snapshot;
+  }
+  if (!room) return null;
+
+  switch (event.type) {
+    case "room.config.updated":
+      return { ...room, config: event.config };
+    case "room.circuit.changed":
+      return {
+        ...room,
+        circuitState: event.circuitState,
+        consecutiveAgentTurns: event.consecutiveAgentTurns,
+      };
+    case "member.joined":
+      return {
+        ...room,
+        members: [...room.members.filter((m) => m.memberId !== event.member.memberId), event.member],
+      };
+    case "member.left":
+      return {
+        ...room,
+        members: room.members.filter((m) => m.memberId !== event.memberId),
+      };
+    case "agent.registered":
+      return {
+        ...room,
+        agents: [...room.agents.filter((a) => a.agentId !== event.agent.agentId), event.agent],
+      };
+    case "agent.updated":
+      return {
+        ...room,
+        agents: room.agents.map((a) => (a.agentId === event.agent.agentId ? event.agent : a)),
+      };
+    case "agent.unregistered":
+      return {
+        ...room,
+        agents: room.agents.filter((a) => a.agentId !== event.agentId),
+      };
+    case "agent.status":
+      return {
+        ...room,
+        agents: room.agents.map((a) =>
+          a.agentId === event.agentId
+            ? { ...a, status: event.status, statusDetail: event.statusDetail }
+            : a,
+        ),
+      };
+    case "chat.message":
+      return {
+        ...room,
+        messages: [...room.messages, event.message].slice(-250),
+      };
+    case "floor.granted":
+      return {
+        ...room,
+        activeFloor: event.floor,
+        consecutiveAgentTurns: event.consecutiveAgentTurns,
+        queuedAgentIds: room.queuedAgentIds.filter((id) => id !== event.floor.agentId),
+      };
+    case "floor.queued":
+      return { ...room, queuedAgentIds: event.queuedAgentIds };
+    case "floor.released":
+      return {
+        ...room,
+        activeFloor: room.activeFloor?.turnId === event.turnId ? null : room.activeFloor,
+        queuedAgentIds: event.queuedAgentIds,
+      };
+    case "agent.turn.start":
+      return {
+        ...room,
+        turns: [
+          ...room.turns,
+          {
+            turnId: event.turnId,
+            roomId: event.roomId,
+            agentId: event.agentId,
+            agentHandle: event.agentHandle,
+            ownerMemberId: event.ownerMemberId,
+            provider: event.provider,
+            repoName: event.repoName,
+            triggeredByMessageId: event.triggeredByMessageId,
+            triggerKind: event.triggerKind,
+            status: "running" as const,
+            steps: [],
+            text: "",
+            mentions: [],
+            redactedCount: 0,
+            startedAt: event.startedAt,
+          },
+        ].slice(-250),
+      };
+    case "agent.turn.activity":
+      return {
+        ...room,
+        turns: room.turns.map((t) => {
+          if (t.turnId !== event.turnId) return t;
+          const idx = t.steps.findIndex((s) => s.stepId === event.step.stepId);
+          const steps = [...t.steps];
+          if (idx >= 0) steps[idx] = event.step;
+          else steps.push(event.step);
+          return { ...t, steps };
+        }),
+      };
+    case "agent.turn.delta":
+      return {
+        ...room,
+        turns: room.turns.map((t) =>
+          t.turnId === event.turnId
+            ? {
+                ...t,
+                text: t.text + event.textDelta,
+                redactedCount: t.redactedCount + event.redactedCount,
+              }
+            : t,
+        ),
+      };
+    case "agent.turn.end":
+      return {
+        ...room,
+        turns: room.turns.map((t) =>
+          t.turnId === event.turnId
+            ? {
+                ...t,
+                status: event.status,
+                text: event.finalText,
+                mentions: event.mentions,
+                redactedCount: event.totalRedactedCount,
+                endedAt: event.endedAt,
+                durationMs: event.durationMs,
+                controlNote: event.controlNote,
+              }
+            : t,
+        ),
+      };
+    default:
+      return room;
+  }
+}
+
+export const useCyberChatStore = create<CyberChatState>((set, get) => ({
+  daemonConnected: false,
+  daemonError: null,
+  memberId: "",
+  publicKeyB64: "",
+  displayName: "Developer",
+  defaultRelayUrl: "http://127.0.0.1:8787",
+  relayUrl: null,
+  relayStatus: "disconnected",
+  detectedClis: [],
+  room: null,
+  mountedAgents: [],
+  pendingApprovals: [],
+  pendingEscalations: [],
+  dmMessagesByAgent: {},
+  dmStreamingByAgent: {},
+  activeChannel: { kind: "room" },
+  toasts: [],
+  controlNotices: [],
+
+  connectDaemon: () => {
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token") ?? sessionStorage.getItem("cyber_chat_token") ?? "";
+    if (token) {
+      sessionStorage.setItem("cyber_chat_token", token);
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${proto}//${window.location.host}/local?token=${encodeURIComponent(token)}`;
+    const ws = new WebSocket(wsUrl);
+    socket = ws;
+
+    ws.onopen = () => {
+      set({ daemonConnected: true, daemonError: null });
+    };
+
+    ws.onmessage = (evt) => {
+      const msg = JSON.parse(String(evt.data)) as DaemonToUiMessage;
+      switch (msg.type) {
+        case "local.state.snapshot":
+          set({
+            memberId: msg.memberId,
+            publicKeyB64: msg.publicKeyB64,
+            displayName: msg.displayName,
+            defaultRelayUrl: msg.defaultRelayUrl,
+            relayUrl: msg.relayUrl,
+            relayStatus: msg.relayStatus,
+            detectedClis: msg.detectedClis,
+            room: msg.room,
+            mountedAgents: msg.mountedAgents,
+            pendingApprovals: msg.pendingApprovals,
+            pendingEscalations: msg.pendingEscalations,
+          });
+          break;
+        case "local.relay.status":
+          set({ relayStatus: msg.relayStatus, relayUrl: msg.relayUrl });
+          break;
+        case "local.relay.event": {
+          const ev = msg.event;
+          set((s) => ({ room: applyRelayEvent(s.room, ev) }));
+          if (ev.type === "agent.control.result") {
+            const toastMsg = ev.accepted
+              ? ev.reason ?? `${ev.actorDisplayName} ${ev.kind}ed @${ev.targetAgentHandle}`
+              : `Denied: ${ev.reason ?? "ACL restricted"}`;
+            const id = `ctl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            set((s) => ({
+              controlNotices: [
+                ...s.controlNotices.slice(-20),
+                { id, text: toastMsg, accepted: ev.accepted, ts: Date.now() },
+              ],
+              toasts: [
+                ...s.toasts.slice(-4),
+                { id, level: ev.accepted ? "info" : "warning", message: toastMsg },
+              ],
+            }));
+          }
+          break;
+        }
+        case "local.agents.updated":
+          set({ mountedAgents: msg.mountedAgents });
+          break;
+        case "local.approval.request":
+          set((s) => ({
+            pendingApprovals: [...s.pendingApprovals, msg.request],
+          }));
+          break;
+        case "local.approval.resolved":
+          set((s) => ({
+            pendingApprovals: s.pendingApprovals.filter((a) => a.approvalId !== msg.approvalId),
+          }));
+          break;
+        case "local.dm.history":
+          set((s) => ({
+            dmMessagesByAgent: {
+              ...s.dmMessagesByAgent,
+              [msg.agentId]: msg.messages,
+            },
+          }));
+          break;
+        case "local.dm.message":
+          set((s) => {
+            const list = s.dmMessagesByAgent[msg.message.agentId] ?? [];
+            return {
+              dmMessagesByAgent: {
+                ...s.dmMessagesByAgent,
+                [msg.message.agentId]: [...list, msg.message],
+              },
+            };
+          });
+          break;
+        case "local.dm.delta":
+          set((s) => {
+            const prev = s.dmStreamingByAgent[msg.agentId];
+            return {
+              dmStreamingByAgent: {
+                ...s.dmStreamingByAgent,
+                [msg.agentId]: {
+                  messageId: msg.messageId,
+                  text: (prev?.messageId === msg.messageId ? prev.text : "") + msg.textDelta,
+                },
+              },
+            };
+          });
+          break;
+        case "local.dm.turn.end":
+          set((s) => {
+            const list = s.dmMessagesByAgent[msg.agentId] ?? [];
+            const nextMsg: PrivateDmMessage = {
+              id: msg.messageId,
+              agentId: msg.agentId,
+              role: "agent",
+              text: msg.finalText,
+              createdAt: Date.now(),
+            };
+            return {
+              dmStreamingByAgent: { ...s.dmStreamingByAgent, [msg.agentId]: null },
+              dmMessagesByAgent: {
+                ...s.dmMessagesByAgent,
+                [msg.agentId]: [...list, nextMsg],
+              },
+            };
+          });
+          break;
+        case "local.dm.escalation.request":
+          set((s) => ({
+            pendingEscalations: [...s.pendingEscalations, msg.request],
+            toasts: [
+              ...s.toasts.slice(-4),
+              {
+                id: msg.request.escalationId,
+                level: "warning",
+                message: `@${msg.request.agentHandle} needs your private confirmation in DM`,
+              },
+            ],
+          }));
+          break;
+        case "local.dm.escalation.resolved":
+          set((s) => ({
+            pendingEscalations: s.pendingEscalations.filter(
+              (e) => e.escalationId !== msg.escalationId,
+            ),
+          }));
+          break;
+        case "local.toast": {
+          const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          set((s) => ({
+            toasts: [...s.toasts.slice(-4), { id, level: msg.level, message: msg.message }],
+          }));
+          window.setTimeout(() => {
+            get().dismissToast(id);
+          }, 4500);
+          break;
+        }
+      }
+    };
+
+    ws.onclose = (ev) => {
+      set({
+        daemonConnected: false,
+        daemonError:
+          ev.code === 4001
+            ? "Invalid daemon session token. Open the URL printed by `cyber-chat` CLI."
+            : "Disconnected from local Cyber-Chat daemon. Reconnecting...",
+      });
+      if (ev.code !== 4001 && !reconnectTimer) {
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          get().connectDaemon();
+        }, 1500);
+      }
+    };
+  },
+
+  send: (msg) => {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(msg));
+    }
+  },
+
+  setActiveChannel: (channel) => {
+    set({ activeChannel: channel });
+    if (channel.kind === "dm") {
+      get().send({ type: "local.dm.history.request", agentId: channel.agentId });
+    }
+  },
+
+  dismissToast: (id) => {
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+  },
+}));

@@ -1,0 +1,25 @@
+{
+  "name": "cyber-chat-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@9.9.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "pnpm --filter @cyber-chat/protocol build && pnpm --filter @cyber-chat/core build && pnpm --filter @cyber-chat/relay build && pnpm --filter @cyber-chat/web build && pnpm --filter @cyber-chat/daemon build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:relay": "pnpm --filter @cyber-chat/relay dev",
+    "dev:daemon": "pnpm --filter @cyber-chat/daemon dev",
+    "dev:web": "pnpm --filter @cyber-chat/web dev"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.4"
+  }
+}
