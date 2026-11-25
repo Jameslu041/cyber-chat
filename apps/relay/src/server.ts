@@ -3,6 +3,7 @@ import http from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
 import {
+  AttachmentKindSchema,
   DaemonToRelayMessageSchema,
   PROTOCOL_VERSION,
   SpeakingModeSchema,
@@ -10,6 +11,7 @@ import {
 } from "@cyber-chat/protocol";
 import { verifyAuthChallenge } from "@cyber-chat/core";
 import { RoomCoordinator, type RelayClientConnection } from "./room-coordinator.js";
+import { MAX_ATTACHMENT_BYTES, RelayAttachmentStore } from "./attachment-store.js";
 import type { RoomStore } from "./store/room-store.js";
 import { SqliteRoomStore } from "./store/sqlite-store.js";
 
@@ -26,6 +28,9 @@ export interface RelayServerOptions {
   port?: number;
   dbPath?: string;
   store?: RoomStore;
+  accessToken?: string;
+  floorTimeoutMs?: number;
+  mentionOrderWindowMs?: number;
 }
 
 export interface RelayServerInstance {
@@ -61,12 +66,50 @@ function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   });
 }
 
+function readRawBody(req: http.IncomingMessage, maxBytes: number = MAX_ATTACHMENT_BYTES): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rejected = false;
+    req.on("data", (chunk: Buffer) => {
+      if (rejected) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        rejected = true;
+        reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (!rejected) {
+        resolve(Buffer.concat(chunks));
+      }
+    });
+    req.on("error", (err) => {
+      if (!rejected) reject(err);
+    });
+  });
+}
+
+function isAuthorizedBearer(header: string | undefined, expectedToken: string): boolean {
+  if (!header) return false;
+  const match = header.match(/^bearer\s+(.+)$/i);
+  if (!match?.[1]) return false;
+  const actualBuf = Buffer.from(match[1].trim(), "utf8");
+  const expectedBuf = Buffer.from(expectedToken, "utf8");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET,POST,OPTIONS",
-    "access-control-allow-headers": "content-type",
+    "access-control-allow-headers":
+      "content-type, authorization, x-room-invite-code, x-file-name, x-attachment-kind, x-redacted-count",
   });
   res.end(JSON.stringify(body));
 }
@@ -77,6 +120,8 @@ export async function startRelayServer(
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8787;
   const store = options.store ?? new SqliteRoomStore(options.dbPath ?? ":memory:");
+  const attachmentStore = new RelayAttachmentStore(options.dbPath);
+  const accessToken = options.accessToken?.trim() || undefined;
   const rooms = new Map<string, RoomCoordinator>();
 
   async function getOrLoadRoom(roomId: string): Promise<RoomCoordinator | null> {
@@ -84,7 +129,10 @@ export async function startRelayServer(
     if (existing) return existing;
     const config = await store.getRoom(roomId);
     if (!config) return null;
-    const coordinator = new RoomCoordinator(config, store);
+    const coordinator = new RoomCoordinator(config, store, {
+      floorTimeoutMs: options.floorTimeoutMs,
+      mentionOrderWindowMs: options.mentionOrderWindowMs,
+    });
     rooms.set(roomId, coordinator);
     return coordinator;
   }
@@ -100,6 +148,10 @@ export async function startRelayServer(
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/rooms") {
+      if (accessToken && !isAuthorizedBearer(req.headers.authorization, accessToken)) {
+        sendJson(res, 401, { error: "Unauthorized: valid Relay access token required" });
+        return;
+      }
       try {
         const raw = await readJsonBody(req);
         const parsed = CreateRoomBodySchema.parse(raw);
@@ -112,6 +164,111 @@ export async function startRelayServer(
       }
       return;
     }
+    const postAttMatch =
+      req.method === "POST"
+        ? url.pathname.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)\/attachments$/)
+        : null;
+    if (postAttMatch?.[1]) {
+      const roomId = postAttMatch[1];
+      const room = await store.getRoom(roomId);
+      if (!room) {
+        sendJson(res, 404, { error: "Room not found" });
+        return;
+      }
+      const inviteHeader = String(req.headers["x-room-invite-code"] ?? "").trim();
+      if (!inviteHeader || inviteHeader !== room.inviteCode) {
+        sendJson(res, 401, { error: "Unauthorized: valid room invite code required" });
+        return;
+      }
+      try {
+        const data = await readRawBody(req, MAX_ATTACHMENT_BYTES);
+        if (data.length === 0) {
+          sendJson(res, 400, { error: "Empty attachment payload" });
+          return;
+        }
+        const rawNameHeader = String(req.headers["x-file-name"] ?? "attachment");
+        let name = "attachment";
+        try {
+          name = decodeURIComponent(rawNameHeader);
+        } catch {
+          name = rawNameHeader;
+        }
+        const mimeType =
+          String(req.headers["content-type"] ?? "application/octet-stream")
+            .split(";")[0]
+            ?.trim() || "application/octet-stream";
+        const kindParsed = AttachmentKindSchema.safeParse(req.headers["x-attachment-kind"]);
+        const kind = kindParsed.success ? kindParsed.data : "file";
+        const redactedCount = Math.max(
+          0,
+          Number.parseInt(String(req.headers["x-redacted-count"] ?? "0"), 10) || 0,
+        );
+        const textPreview =
+          kind === "text" ? data.toString("utf8").slice(0, 4000) : undefined;
+        const attachment = attachmentStore.save({
+          roomId,
+          name,
+          mimeType,
+          kind,
+          data,
+          redactedCount,
+          textPreview,
+        });
+        sendJson(res, 201, { attachment });
+      } catch (err) {
+        const status =
+          typeof err === "object" && err && "statusCode" in err
+            ? Number((err as { statusCode?: number }).statusCode) || 400
+            : 400;
+        sendJson(res, status, {
+          error: err instanceof Error ? err.message : "Failed to save attachment",
+        });
+      }
+      return;
+    }
+
+    const getAttMatch =
+      req.method === "GET"
+        ? url.pathname.match(/^\/api\/rooms\/([a-zA-Z0-9_-]+)\/attachments\/([a-zA-Z0-9_-]+)$/)
+        : null;
+    if (getAttMatch?.[1] && getAttMatch[2]) {
+      const roomId = getAttMatch[1];
+      const attachmentId = getAttMatch[2];
+      const room = await store.getRoom(roomId);
+      if (!room) {
+        sendJson(res, 404, { error: "Room not found" });
+        return;
+      }
+      const invite =
+        String(req.headers["x-room-invite-code"] ?? url.searchParams.get("inviteCode") ?? "").trim();
+      if (!invite || invite !== room.inviteCode) {
+        sendJson(res, 401, { error: "Unauthorized: valid room invite code required" });
+        return;
+      }
+      const found = attachmentStore.get(roomId, attachmentId);
+      if (!found) {
+        sendJson(res, 404, { error: "Attachment not found" });
+        return;
+      }
+      const lowerMime = found.meta.mimeType.toLowerCase();
+      const forceDownload =
+        lowerMime.includes("svg") || lowerMime.includes("html") || lowerMime.includes("xml");
+      const headers: Record<string, string | number> = {
+        "content-type": forceDownload ? "application/octet-stream" : found.meta.mimeType,
+        "content-length": found.data.length,
+        "x-content-type-options": "nosniff",
+        "cache-control": "private, max-age=3600",
+        "access-control-allow-origin": "*",
+      };
+      if (forceDownload) {
+        headers["content-disposition"] =
+          `attachment; filename="${found.meta.name.replace(/["\r\n]/g, "_")}"`;
+      }
+      res.writeHead(200, headers);
+      res.end(found.data);
+      return;
+    }
+
     sendJson(res, 404, { error: "Not found" });
   });
 
@@ -266,6 +423,9 @@ export async function startRelayServer(
               interruptAllowlist: msg.interruptAllowlist,
               safetyMode: msg.safetyMode,
               repoSummary: msg.repoSummary,
+              vendor: msg.vendor,
+              model: msg.model,
+              reasoningEffort: msg.reasoningEffort,
             });
             break;
           case "agent.unregister":
@@ -283,6 +443,8 @@ export async function startRelayServer(
             await coordinator.handleHumanMessage(authedConn, {
               text: msg.text,
               mentions: msg.mentions,
+              attachments: msg.attachments,
+              replyTo: msg.replyTo,
               redactedCount: msg.redactedCount,
               sourceDmAgentHandle: msg.sourceDmAgentHandle,
             });
@@ -328,8 +490,8 @@ export async function startRelayServer(
             }
             coordinator.forwardSignedControl(authedConn, msg.envelope);
             break;
-          case "agent.control.result":
-            coordinator.broadcastControlResult({
+          case "agent.control.result": {
+            const allowed = coordinator.handleControlResult(authedConn.memberId, {
               v: PROTOCOL_VERSION,
               type: "agent.control.result",
               roomId: msg.roomId,
@@ -342,7 +504,16 @@ export async function startRelayServer(
               accepted: msg.accepted,
               reason: msg.reason,
             });
+            if (!allowed) {
+              sendMsg({
+                v: PROTOCOL_VERSION,
+                type: "error",
+                code: "FORBIDDEN",
+                message: "Only the target agent owner may publish control results",
+              });
+            }
             break;
+          }
         }
       } catch (err) {
         sendMsg({
@@ -392,6 +563,7 @@ export async function startRelayServer(
         wss.close(() => resolve());
       });
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      attachmentStore.close();
       await store.close();
     },
   };

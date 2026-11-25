@@ -2,14 +2,35 @@ import { create } from "zustand";
 import type {
   DaemonToUiMessage,
   DetectedCli,
+  DirectoryEntry,
   LocalApprovalRequest,
   LocalMountedAgent,
   PrivateDmMessage,
   PrivateEscalationRequest,
+  RecentRoomEntry,
   RelayToDaemonMessage,
   RoomSnapshot,
+  SavedAgentPreset,
+  TurnActivityStep,
   UiToDaemonMessage,
 } from "@cyber-chat/protocol";
+
+export interface DirListingResult {
+  currentPath: string;
+  parentPath: string | null;
+  isGitRepo: boolean;
+  suggestedRepoName: string;
+  entries: DirectoryEntry[];
+  error?: string;
+}
+
+export interface DirPickResult {
+  canceled: boolean;
+  selectedPath?: string;
+  suggestedRepoName?: string;
+  isGitRepo?: boolean;
+  error?: string;
+}
 
 export interface ToastItem {
   id: string;
@@ -17,9 +38,44 @@ export interface ToastItem {
   message: string;
 }
 
+export interface GroupDraftState {
+  text: string;
+  sourceDmAgentId?: string;
+  sourceDmAgentHandle?: string;
+}
+
+export interface RedactionPreviewResult {
+  redactedText: string;
+  redactedCount: number;
+  categories: string[];
+  mentions: string[];
+}
+
+export interface DmSummarizeResult {
+  ok: boolean;
+  summaryText?: string;
+  error?: string;
+}
+
 export type ActiveChannel =
   | { kind: "room" }
   | { kind: "dm"; agentId: string };
+
+function keepRecentRecord<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T,
+  maxEntries: number = 20,
+): Record<string, T> {
+  const next = { ...record, [key]: value };
+  const keys = Object.keys(next);
+  if (keys.length > maxEntries) {
+    for (const oldKey of keys.slice(0, keys.length - maxEntries)) {
+      delete next[oldKey];
+    }
+  }
+  return next;
+}
 
 interface CyberChatState {
   daemonConnected: boolean;
@@ -35,8 +91,15 @@ interface CyberChatState {
   mountedAgents: LocalMountedAgent[];
   pendingApprovals: LocalApprovalRequest[];
   pendingEscalations: PrivateEscalationRequest[];
+  savedPresets: SavedAgentPreset[];
+  recentRooms: RecentRoomEntry[];
+  dirListings: Record<string, DirListingResult>;
+  dirPicks: Record<string, DirPickResult>;
   dmMessagesByAgent: Record<string, PrivateDmMessage[]>;
-  dmStreamingByAgent: Record<string, { messageId: string; text: string } | null>;
+  dmStreamingByAgent: Record<string, { messageId: string; text: string; steps: TurnActivityStep[] } | null>;
+  groupDraft: GroupDraftState | null;
+  redactionPreviews: Record<string, RedactionPreviewResult>;
+  dmSummaries: Record<string, DmSummarizeResult>;
   activeChannel: ActiveChannel;
   toasts: ToastItem[];
   controlNotices: Array<{ id: string; text: string; accepted: boolean; ts: number }>;
@@ -44,6 +107,8 @@ interface CyberChatState {
   connectDaemon: () => void;
   send: (msg: UiToDaemonMessage) => void;
   setActiveChannel: (channel: ActiveChannel) => void;
+  setGroupDraft: (draft: GroupDraftState | null) => void;
+  pushToast: (level: ToastItem["level"], message: string) => void;
   dismissToast: (id: string) => void;
 }
 
@@ -84,6 +149,16 @@ function applyRelayEvent(room: RoomSnapshot | null, event: RelayToDaemonMessage)
       return {
         ...room,
         agents: room.agents.map((a) => (a.agentId === event.agent.agentId ? event.agent : a)),
+        turns: room.turns.map((t) =>
+          t.agentId === event.agent.agentId && t.status === "running"
+            ? {
+                ...t,
+                vendor: event.agent.vendor,
+                model: event.agent.model,
+                reasoningEffort: event.agent.reasoningEffort,
+              }
+            : t,
+        ),
       };
     case "agent.unregistered":
       return {
@@ -131,6 +206,9 @@ function applyRelayEvent(room: RoomSnapshot | null, event: RelayToDaemonMessage)
             agentHandle: event.agentHandle,
             ownerMemberId: event.ownerMemberId,
             provider: event.provider,
+            vendor: event.vendor,
+            model: event.model,
+            reasoningEffort: event.reasoningEffort,
             repoName: event.repoName,
             triggeredByMessageId: event.triggeredByMessageId,
             triggerKind: event.triggerKind,
@@ -205,8 +283,15 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
   mountedAgents: [],
   pendingApprovals: [],
   pendingEscalations: [],
+  savedPresets: [],
+  recentRooms: [],
+  dirListings: {},
+  dirPicks: {},
   dmMessagesByAgent: {},
   dmStreamingByAgent: {},
+  groupDraft: null,
+  redactionPreviews: {},
+  dmSummaries: {},
   activeChannel: { kind: "room" },
   toasts: [],
   controlNotices: [],
@@ -245,6 +330,8 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
             mountedAgents: msg.mountedAgents,
             pendingApprovals: msg.pendingApprovals,
             pendingEscalations: msg.pendingEscalations,
+            savedPresets: msg.savedPresets ?? [],
+            recentRooms: msg.recentRooms ?? [],
           });
           break;
         case "local.relay.status":
@@ -268,11 +355,24 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
                 { id, level: ev.accepted ? "info" : "warning", message: toastMsg },
               ],
             }));
+            window.setTimeout(() => {
+              get().dismissToast(id);
+            }, 4500);
           }
           break;
         }
         case "local.agents.updated":
-          set({ mountedAgents: msg.mountedAgents });
+          set((s) => {
+            const mountedIds = new Set(msg.mountedAgents.map((a) => a.agentId));
+            const nextStreaming: typeof s.dmStreamingByAgent = {};
+            for (const [agId, val] of Object.entries(s.dmStreamingByAgent)) {
+              if (mountedIds.has(agId)) nextStreaming[agId] = val;
+            }
+            return {
+              mountedAgents: msg.mountedAgents,
+              dmStreamingByAgent: nextStreaming,
+            };
+          });
           break;
         case "local.approval.request":
           set((s) => ({
@@ -303,6 +403,34 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
             };
           });
           break;
+        case "local.dm.turn.start":
+          set((s) => ({
+            dmStreamingByAgent: {
+              ...s.dmStreamingByAgent,
+              [msg.agentId]: { messageId: msg.messageId, text: "", steps: [] },
+            },
+          }));
+          break;
+        case "local.dm.activity":
+          set((s) => {
+            const prev = s.dmStreamingByAgent[msg.agentId];
+            const prevSteps = prev?.messageId === msg.messageId ? prev.steps : [];
+            const idx = prevSteps.findIndex((st) => st.stepId === msg.step.stepId);
+            const steps = [...prevSteps];
+            if (idx >= 0) steps[idx] = msg.step;
+            else steps.push(msg.step);
+            return {
+              dmStreamingByAgent: {
+                ...s.dmStreamingByAgent,
+                [msg.agentId]: {
+                  messageId: msg.messageId,
+                  text: prev?.messageId === msg.messageId ? prev.text : "",
+                  steps,
+                },
+              },
+            };
+          });
+          break;
         case "local.dm.delta":
           set((s) => {
             const prev = s.dmStreamingByAgent[msg.agentId];
@@ -312,6 +440,7 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
                 [msg.agentId]: {
                   messageId: msg.messageId,
                   text: (prev?.messageId === msg.messageId ? prev.text : "") + msg.textDelta,
+                  steps: prev?.messageId === msg.messageId ? prev.steps : [],
                 },
               },
             };
@@ -325,6 +454,8 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
               agentId: msg.agentId,
               role: "agent",
               text: msg.finalText,
+              steps: msg.steps,
+              status: msg.status,
               createdAt: Date.now(),
             };
             return {
@@ -336,24 +467,84 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
             };
           });
           break;
-        case "local.dm.escalation.request":
+        case "local.redaction.preview.result":
           set((s) => ({
-            pendingEscalations: [...s.pendingEscalations, msg.request],
-            toasts: [
-              ...s.toasts.slice(-4),
-              {
-                id: msg.request.escalationId,
-                level: "warning",
-                message: `@${msg.request.agentHandle} needs your private confirmation in DM`,
-              },
-            ],
+            redactionPreviews: keepRecentRecord(s.redactionPreviews, msg.requestId, {
+              redactedText: msg.redactedText,
+              redactedCount: msg.redactedCount,
+              categories: msg.categories,
+              mentions: msg.mentions,
+            }),
           }));
           break;
+        case "local.dm.summarize.result":
+          set((s) => ({
+            dmSummaries: keepRecentRecord(s.dmSummaries, msg.requestId, {
+              ok: msg.ok,
+              summaryText: msg.summaryText,
+              error: msg.error,
+            }),
+          }));
+          break;
+        case "local.presets.updated":
+          set({ savedPresets: msg.savedPresets });
+          break;
+        case "local.recent_rooms.updated":
+          set({ recentRooms: msg.recentRooms });
+          break;
+        case "local.fs.list_dirs.result":
+          set((s) => ({
+            dirListings: keepRecentRecord(s.dirListings, msg.requestId, {
+              currentPath: msg.currentPath,
+              parentPath: msg.parentPath,
+              isGitRepo: msg.isGitRepo,
+              suggestedRepoName: msg.suggestedRepoName,
+              entries: msg.entries,
+              error: msg.error,
+            }),
+          }));
+          break;
+        case "local.fs.pick_dir.result":
+          set((s) => ({
+            dirPicks: keepRecentRecord(s.dirPicks, msg.requestId, {
+              canceled: msg.canceled,
+              selectedPath: msg.selectedPath,
+              suggestedRepoName: msg.suggestedRepoName,
+              isGitRepo: msg.isGitRepo,
+              error: msg.error,
+            }),
+          }));
+          break;
+        case "local.dm.escalation.request": {
+          const ch = get().activeChannel;
+          const viewingTargetDm = ch.kind === "dm" && ch.agentId === msg.request.agentId;
+          set((s) => ({
+            pendingEscalations: [...s.pendingEscalations, msg.request],
+            toasts: viewingTargetDm
+              ? s.toasts
+              : [
+                  ...s.toasts.slice(-4),
+                  {
+                    id: msg.request.escalationId,
+                    level: "warning",
+                    message: `@${msg.request.agentHandle} needs your private confirmation in DM`,
+                  },
+                ],
+          }));
+          if (!viewingTargetDm) {
+            const toastId = msg.request.escalationId;
+            window.setTimeout(() => {
+              get().dismissToast(toastId);
+            }, 5000);
+          }
+          break;
+        }
         case "local.dm.escalation.resolved":
           set((s) => ({
             pendingEscalations: s.pendingEscalations.filter(
               (e) => e.escalationId !== msg.escalationId,
             ),
+            toasts: s.toasts.filter((t) => t.id !== msg.escalationId),
           }));
           break;
         case "local.toast": {
@@ -397,6 +588,20 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
     if (channel.kind === "dm") {
       get().send({ type: "local.dm.history.request", agentId: channel.agentId });
     }
+  },
+
+  setGroupDraft: (draft) => {
+    set({ groupDraft: draft });
+  },
+
+  pushToast: (level, message) => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    set((s) => ({
+      toasts: [...s.toasts.slice(-4), { id, level, message }],
+    }));
+    window.setTimeout(() => {
+      get().dismissToast(id);
+    }, 4500);
   },
 
   dismissToast: (id) => {

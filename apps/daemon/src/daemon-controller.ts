@@ -1,12 +1,20 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   PROTOCOL_VERSION,
   type AgentCard,
   type AgentProvider,
+  type ChatAttachment,
   type DaemonToUiMessage,
   type DetectedCli,
+  type DirectoryEntry,
   type LocalApprovalRequest,
   type LocalMountedAgent,
   type PrivateDmMessage,
@@ -14,12 +22,15 @@ import {
   type RelayToDaemonMessage,
   type RoomConfig,
   type RoomSnapshot,
+  type SavedAgentPreset,
   type SignedControlEnvelope,
+  type TurnActivityStep,
   type UiToDaemonMessage,
 } from "@cyber-chat/protocol";
 import {
   RuleTriageGate,
   SecretRedactor,
+  StreamingSecretRedactor,
   buildPrivateDmPrompt,
   buildRoomSystemPrompt,
   buildRoomTurnPrompt,
@@ -30,18 +41,35 @@ import {
   type LocalIdentity,
 } from "@cyber-chat/core";
 import { LocalAclGuard } from "./acl-guard.js";
+import {
+  LocalAttachmentStore,
+  MAX_LOCAL_ATTACHMENT_BYTES,
+  classifyAttachmentKind,
+  isSupportedVisionMime,
+} from "./attachment-cache.js";
 import { detectInstalledClis } from "./cli-detector.js";
 import { LocalDaemonDb } from "./local-db.js";
 import { RelayClient, wsToHttpRelayUrl, type RelayConnectionState } from "./relay-client.js";
 import { MockAgentAdapter } from "./adapters/mock-adapter.js";
 import { CodexAgentAdapter } from "./adapters/codex-adapter.js";
 import { ClaudeCodeAgentAdapter } from "./adapters/claude-code-adapter.js";
-import type {
-  AdapterCallbacks,
-  AdapterTurnInput,
-  AgentAdapter,
-  OwnerMcpBridgeConfig,
+import {
+  isSensitiveFilePath,
+  type AdapterCallbacks,
+  type AdapterImageInput,
+  type AdapterTurnInput,
+  type AgentAdapter,
+  type OwnerMcpBridgeConfig,
 } from "./adapters/types.js";
+
+interface TriggerEvalParams {
+  messageId: string;
+  text: string;
+  mentions: string[];
+  senderName: string;
+  isAgentTriggered: boolean;
+  sourceAgentId?: string;
+}
 
 interface MountedAgentRuntime {
   meta: LocalMountedAgent;
@@ -50,7 +78,10 @@ interface MountedAgentRuntime {
   sessionStarted: boolean;
   activeRoomTurnId: string | null;
   activeRoomTurnPromise: Promise<void> | null;
+  activeRoomControlNote: string | null;
   activeDmMessageId: string | null;
+  activeDmPromise: Promise<void> | null;
+  deferredRoomTrigger: TriggerEvalParams | null;
   pendingSteer: { instruction: string; actorName: string } | null;
 }
 
@@ -69,6 +100,7 @@ interface PendingEscalation {
 export interface DaemonControllerOptions {
   identity: LocalIdentity;
   defaultRelayUrl: string;
+  defaultRelayAccessToken?: string;
   displayName?: string;
   dbPath?: string;
   internalToken: string;
@@ -87,6 +119,7 @@ export class DaemonController {
   private readonly agents = new Map<string, MountedAgentRuntime>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly pendingEscalations = new Map<string, PendingEscalation>();
+  private readonly attachments: LocalAttachmentStore;
 
   private displayName: string;
   private relayUrl: string | null = null;
@@ -97,8 +130,13 @@ export class DaemonController {
 
   constructor(private readonly options: DaemonControllerOptions) {
     this.identity = options.identity;
-    this.displayName = options.displayName ?? "Developer";
     this.db = new LocalDaemonDb(options.dbPath);
+    this.attachments = new LocalAttachmentStore(options.dbPath);
+    this.displayName =
+      options.displayName ??
+      this.db.getPreference("displayName") ??
+      process.env.USER ??
+      "Developer";
 
     this.relayClient = new RelayClient(this.identity, {
       onStateChange: (state, error) => {
@@ -145,6 +183,8 @@ export class DaemonController {
       mountedAgents: Array.from(this.agents.values()).map((a) => a.meta),
       pendingApprovals: Array.from(this.pendingApprovals.values()).map((p) => p.request),
       pendingEscalations: Array.from(this.pendingEscalations.values()).map((p) => p.request),
+      savedPresets: this.db.listAgentPresets(),
+      recentRooms: this.db.listRecentRooms(),
     };
   }
 
@@ -182,7 +222,7 @@ export class DaemonController {
       agentId: params.agentId,
       role: "escalation",
       text: params.contextSummary
-        ? `${params.question}\n\n_${params.contextSummary}_`
+        ? `${params.question}\n\n> ${params.contextSummary.replace(/\r?\n/g, "\n> ")}`
         : params.question,
       options: params.options,
       escalationId,
@@ -216,10 +256,16 @@ export class DaemonController {
 
       case "local.room.create": {
         this.displayName = msg.displayName;
+        this.db.setPreference("displayName", msg.displayName);
         const httpBase = wsToHttpRelayUrl(msg.relayUrl);
+        const token = msg.relayAccessToken?.trim() || this.options.defaultRelayAccessToken?.trim();
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (token) {
+          headers.authorization = `Bearer ${token}`;
+        }
         const res = await fetch(`${httpBase}/api/rooms`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers,
           body: JSON.stringify({
             name: msg.roomName,
             speakingMode: msg.speakingMode,
@@ -238,11 +284,23 @@ export class DaemonController {
 
       case "local.room.join": {
         this.displayName = msg.displayName;
+        this.db.setPreference("displayName", msg.displayName);
         this.joinRoom(msg.relayUrl, msg.roomId, msg.inviteCode, msg.displayName);
         break;
       }
 
       case "local.room.leave": {
+        for (const runtime of this.agents.values()) {
+          if (runtime.activeRoomTurnId) {
+            await runtime.adapter.interrupt(runtime.activeRoomTurnId).catch(() => {});
+            runtime.activeRoomTurnId = null;
+          }
+          runtime.activeRoomControlNote = null;
+          runtime.pendingSteer = null;
+          runtime.deferredRoomTrigger = null;
+          this.cancelPendingForAgent(runtime.meta.agentId, "Left room", true);
+          runtime.meta = { ...runtime.meta, status: "idle", statusDetail: undefined };
+        }
         if (this.room) {
           this.relayClient.send({
             v: PROTOCOL_VERSION,
@@ -284,25 +342,56 @@ export class DaemonController {
 
       case "local.chat.send": {
         if (!this.room) return;
+        const attachments = msg.attachments ?? [];
+        if (!msg.text.trim() && attachments.length === 0) return;
         // Run outbound redactor on human message too (using all mounted agents' .env secrets)
         const combinedRedactor = this.createCombinedRedactor();
         const redacted = combinedRedactor.redact(msg.text);
         const mentions = extractMentions(redacted.text);
+        const attachmentRedacted = attachments.reduce((sum, a) => sum + (a.redactedCount ?? 0), 0);
         this.relayClient.send({
           v: PROTOCOL_VERSION,
           type: "chat.send",
           roomId: this.room.config.roomId,
           text: redacted.text,
           mentions,
-          redactedCount: redacted.count,
+          attachments,
+          replyTo: msg.replyTo,
+          redactedCount: redacted.count + attachmentRedacted,
+          sourceDmAgentHandle: msg.sourceDmAgentHandle,
         });
         break;
       }
 
       case "local.agent.mount": {
+        if (msg.provider === "acp") {
+          this.toast("error", "ACP adapter is scheduled for Milestone 2 and not available yet.");
+          return;
+        }
+        const workspacePath = this.expandWorkspacePath(msg.workspacePath);
+        if (
+          msg.provider !== "mock" &&
+          (!fs.existsSync(workspacePath) || !fs.statSync(workspacePath).isDirectory())
+        ) {
+          this.toast("error", `Workspace directory does not exist: ${workspacePath}`);
+          return;
+        }
+        const cliInfo =
+          this.detectedClis.find((c) => c.provider === msg.provider && c.available) ??
+          this.detectedClis.find((c) => c.provider === msg.provider);
+        const defaultVendor =
+          msg.provider === "codex"
+            ? "OpenAI"
+            : msg.provider === "claude"
+              ? "Anthropic"
+              : "Built-in";
+        const vendor = cliInfo?.vendor ?? defaultVendor;
+        const model = msg.model?.trim() || cliInfo?.defaultModel;
+        const reasoningEffort = msg.reasoningEffort?.trim() || cliInfo?.defaultEffort;
+
         const agentId = `ag_${crypto.randomBytes(6).toString("hex")}`;
         const envSecrets = msg.envRedactionEnabled
-          ? loadEnvSecretsFromWorkspace(msg.workspacePath)
+          ? loadEnvSecretsFromWorkspace(workspacePath)
           : [];
         const redactor = new SecretRedactor({ exactSecrets: envSecrets });
         const meta: LocalMountedAgent = {
@@ -310,13 +399,16 @@ export class DaemonController {
           ownerMemberId: this.identity.memberId,
           handle: msg.handle,
           provider: msg.provider,
+          vendor,
+          model,
+          reasoningEffort,
           repoName: msg.repoName,
           repoSummary: msg.repoSummary,
           status: "idle",
           interruptPolicy: msg.interruptPolicy,
           interruptAllowlist: msg.interruptAllowlist,
           safetyMode: msg.safetyMode,
-          workspacePath: msg.workspacePath,
+          workspacePath,
           keywords: msg.keywords,
           envRedactionEnabled: msg.envRedactionEnabled,
           redactedEnvKeysCount: envSecrets.length,
@@ -329,8 +421,17 @@ export class DaemonController {
           sessionStarted: false,
           activeRoomTurnId: null,
           activeRoomTurnPromise: null,
+          activeRoomControlNote: null,
           activeDmMessageId: null,
+          activeDmPromise: null,
+          deferredRoomTrigger: null,
           pendingSteer: null,
+        });
+
+        this.db.saveAgentPreset(this.buildPresetFromMeta(meta));
+        this.options.broadcastUi({
+          type: "local.presets.updated",
+          savedPresets: this.db.listAgentPresets(),
         });
 
         if (this.room) {
@@ -344,6 +445,16 @@ export class DaemonController {
       case "local.agent.unmount": {
         const runtime = this.agents.get(msg.agentId);
         if (!runtime) return;
+        if (runtime.activeRoomTurnId) {
+          await runtime.adapter.interrupt(runtime.activeRoomTurnId).catch(() => {});
+          runtime.activeRoomTurnId = null;
+        }
+        if (runtime.activeDmMessageId) {
+          await runtime.adapter.interrupt(runtime.activeDmMessageId).catch(() => {});
+          runtime.activeDmMessageId = null;
+        }
+        runtime.deferredRoomTrigger = null;
+        this.cancelPendingForAgent(msg.agentId, "Agent unmounted", false);
         await runtime.adapter.dispose();
         this.agents.delete(msg.agentId);
         if (this.room) {
@@ -368,6 +479,11 @@ export class DaemonController {
           safetyMode: msg.safetyMode ?? runtime.meta.safetyMode,
           repoSummary: msg.repoSummary ?? runtime.meta.repoSummary,
         };
+        this.db.saveAgentPreset(this.buildPresetFromMeta(runtime.meta));
+        this.options.broadcastUi({
+          type: "local.presets.updated",
+          savedPresets: this.db.listAgentPresets(),
+        });
         if (this.room) {
           this.relayClient.send({
             v: PROTOCOL_VERSION,
@@ -484,11 +600,15 @@ export class DaemonController {
         });
 
         pending.resolve(msg.replyText);
+        const runtime = this.agents.get(msg.agentId);
+        if (runtime?.activeRoomTurnId) {
+          this.updateLocalAgentStatus(runtime, "thinking", "Resuming with owner guidance...");
+        }
         break;
       }
 
       case "local.dm.send": {
-        await this.runPrivateDmTurn(msg.agentId, msg.text);
+        await this.runPrivateDmTurn(msg.agentId, msg.text, msg.attachments);
         break;
       }
 
@@ -497,6 +617,57 @@ export class DaemonController {
         if (runtime?.activeDmMessageId) {
           await runtime.adapter.interrupt(runtime.activeDmMessageId);
         }
+        break;
+      }
+
+      case "local.redaction.preview": {
+        const runtime = msg.agentId ? this.agents.get(msg.agentId) : undefined;
+        const redactor = runtime?.redactor ?? this.createCombinedRedactor();
+        const res = redactor.redact(msg.text);
+        const mentions = extractMentions(res.text);
+        this.options.broadcastUi({
+          type: "local.redaction.preview.result",
+          requestId: msg.requestId,
+          redactedText: res.text,
+          redactedCount: res.count,
+          categories: res.categories,
+          mentions,
+        });
+        break;
+      }
+
+      case "local.dm.summarize_for_group": {
+        await this.runDmSummarizeForGroup(msg.requestId, msg.agentId, msg.sourceText);
+        break;
+      }
+
+      case "local.preset.delete": {
+        this.db.deleteAgentPreset(msg.presetId);
+        this.options.broadcastUi({
+          type: "local.presets.updated",
+          savedPresets: this.db.listAgentPresets(),
+        });
+        break;
+      }
+
+      case "local.recent_room.delete": {
+        this.db.deleteRecentRoom(msg.roomId);
+        this.options.broadcastUi({
+          type: "local.recent_rooms.updated",
+          recentRooms: this.db.listRecentRooms(),
+        });
+        break;
+      }
+
+      case "local.fs.list_dirs": {
+        this.options.broadcastUi(this.listLocalDirectories(msg.requestId, msg.targetPath));
+        break;
+      }
+
+      case "local.fs.pick_dir": {
+        void this.pickLocalDirectory(msg.requestId, msg.initialPath).then((res) =>
+          this.options.broadcastUi(res),
+        );
         break;
       }
 
@@ -515,6 +686,7 @@ export class DaemonController {
           roomId: this.room.config.roomId,
           text: redacted.text,
           mentions,
+          attachments: [],
           redactedCount: redacted.count,
           sourceDmAgentHandle: runtime?.meta.handle,
         });
@@ -522,6 +694,127 @@ export class DaemonController {
         break;
       }
     }
+  }
+
+  async handleLocalAttachmentUpload(params: {
+    scope: "room" | "dm";
+    name: string;
+    mimeType: string;
+    data: Buffer;
+  }): Promise<ChatAttachment> {
+    if (params.data.length === 0 || params.data.length > MAX_LOCAL_ATTACHMENT_BYTES) {
+      throw new Error(
+        `Attachment size must be between 1 byte and ${Math.round(MAX_LOCAL_ATTACHMENT_BYTES / (1024 * 1024))} MB`,
+      );
+    }
+
+    const safeName = path.basename(params.name.trim() || "attachment").slice(0, 200) || "attachment";
+    const kind = classifyAttachmentKind(safeName, params.mimeType);
+
+    if (params.scope === "dm") {
+      const id = this.attachments.createNewId();
+      const textPreview =
+        kind === "text" ? params.data.toString("utf8").slice(0, 4000) : undefined;
+      const meta: ChatAttachment = {
+        id,
+        kind,
+        name: safeName,
+        mimeType: params.mimeType || "application/octet-stream",
+        sizeBytes: params.data.length,
+        scope: "dm",
+        redactedCount: 0,
+        ...(textPreview !== undefined ? { textPreview } : {}),
+      };
+      this.attachments.put(meta, params.data);
+      return meta;
+    }
+
+    if (!this.room || !this.relayUrl) {
+      throw new Error("Join a room before uploading room attachments");
+    }
+    if (isSensitiveFilePath(params.name) || isSensitiveFilePath(safeName)) {
+      throw new Error(
+        `Refused to upload sensitive file "${safeName}" to group room. Use Private DM instead.`,
+      );
+    }
+
+    let uploadData = params.data;
+    let redactedCount = 0;
+    let textPreview: string | undefined;
+    if (kind === "text") {
+      const rawText = params.data.toString("utf8");
+      const redacted = this.createCombinedRedactor().redact(rawText);
+      redactedCount = redacted.count;
+      uploadData = Buffer.from(redacted.text, "utf8");
+      textPreview = redacted.text.slice(0, 4000);
+    }
+
+    const httpBase = wsToHttpRelayUrl(this.relayUrl);
+    const res = await fetch(
+      `${httpBase}/api/rooms/${encodeURIComponent(this.room.config.roomId)}/attachments`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": params.mimeType || "application/octet-stream",
+          "x-room-invite-code": this.room.config.inviteCode,
+          "x-file-name": encodeURIComponent(safeName),
+          "x-attachment-kind": kind,
+          "x-redacted-count": String(redactedCount),
+        },
+        body: new Uint8Array(uploadData),
+      },
+    );
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error ?? `Relay rejected attachment (HTTP ${res.status})`);
+    }
+    const { attachment } = (await res.json()) as { attachment: ChatAttachment };
+    const normalized: ChatAttachment = {
+      ...attachment,
+      scope: "room",
+      ...(textPreview !== undefined && attachment.textPreview === undefined
+        ? { textPreview }
+        : {}),
+    };
+    this.attachments.put(normalized, uploadData);
+    return normalized;
+  }
+
+  async handleLocalAttachmentDownload(
+    attachmentId: string,
+    scope: "room" | "dm",
+  ): Promise<{ meta: ChatAttachment; localPath: string; data: Buffer } | null> {
+    const cached = this.attachments.get(attachmentId);
+    if (cached) {
+      return cached;
+    }
+    if (scope !== "room" || !this.room || !this.relayUrl) {
+      return null;
+    }
+    const httpBase = wsToHttpRelayUrl(this.relayUrl);
+    const url = `${httpBase}/api/rooms/${encodeURIComponent(this.room.config.roomId)}/attachments/${encodeURIComponent(attachmentId)}`;
+    const res = await fetch(url, {
+      headers: { "x-room-invite-code": this.room.config.inviteCode },
+    });
+    if (!res.ok) return null;
+
+    const data = Buffer.from(await res.arrayBuffer());
+    const mimeType =
+      res.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
+    const roomMeta = this.room.messages
+      .flatMap((m) => m.attachments ?? [])
+      .find((a) => a.id === attachmentId);
+    const meta: ChatAttachment = roomMeta ?? {
+      id: attachmentId,
+      kind: classifyAttachmentKind(attachmentId, mimeType),
+      name: attachmentId,
+      mimeType,
+      sizeBytes: data.length,
+      scope: "room",
+      redactedCount: 0,
+    };
+    const stored = this.attachments.put(meta, data);
+    return { ...stored, data };
   }
 
   async dispose(): Promise<void> {
@@ -532,6 +825,7 @@ export class DaemonController {
     this.agents.clear();
     for (const p of this.pendingApprovals.values()) clearTimeout(p.timer);
     for (const p of this.pendingEscalations.values()) clearTimeout(p.timer);
+    this.attachments.dispose();
     this.db.close();
   }
 
@@ -566,6 +860,20 @@ export class DaemonController {
         this.aclGuard.clearMembers();
         for (const m of msg.snapshot.members) {
           this.aclGuard.setMemberPublicKey(m.memberId, m.publicKeyB64);
+        }
+        if (this.relayUrl) {
+          this.db.saveRecentRoom({
+            roomId: msg.snapshot.config.roomId,
+            roomName: msg.snapshot.config.name,
+            inviteCode: msg.snapshot.config.inviteCode,
+            relayUrl: this.relayUrl,
+            displayName: this.displayName,
+            lastJoinedAt: Date.now(),
+          });
+          this.options.broadcastUi({
+            type: "local.recent_rooms.updated",
+            recentRooms: this.db.listRecentRooms(),
+          });
         }
         // Register all mounted local agents into the newly joined room
         for (const runtime of this.agents.values()) {
@@ -629,6 +937,10 @@ export class DaemonController {
       }
 
       case "error": {
+        if (msg.code === "INVALID_INVITE" || msg.code === "ROOM_NOT_FOUND") {
+          this.pendingJoin = null;
+          this.relayClient.disconnect();
+        }
         this.toast("error", `[Relay] ${msg.message}`);
         break;
       }
@@ -673,6 +985,16 @@ export class DaemonController {
         this.room = {
           ...this.room,
           agents: this.room.agents.map((a) => (a.agentId === msg.agent.agentId ? msg.agent : a)),
+          turns: this.room.turns.map((t) =>
+            t.agentId === msg.agent.agentId && t.status === "running"
+              ? {
+                  ...t,
+                  vendor: msg.agent.vendor,
+                  model: msg.agent.model,
+                  reasoningEffort: msg.agent.reasoningEffort,
+                }
+              : t,
+          ),
         };
         break;
       case "agent.unregistered":
@@ -727,6 +1049,9 @@ export class DaemonController {
               agentHandle: msg.agentHandle,
               ownerMemberId: msg.ownerMemberId,
               provider: msg.provider,
+              vendor: msg.vendor,
+              model: msg.model,
+              reasoningEffort: msg.reasoningEffort,
               repoName: msg.repoName,
               triggeredByMessageId: msg.triggeredByMessageId,
               triggerKind: msg.triggerKind,
@@ -789,26 +1114,45 @@ export class DaemonController {
     }
   }
 
-  private async evaluateTriggersForMessage(params: {
-    messageId: string;
-    text: string;
-    mentions: string[];
-    senderName: string;
-    isAgentTriggered: boolean;
-    sourceAgentId?: string;
-  }): Promise<void> {
+  private async evaluateTriggersForMessage(params: TriggerEvalParams): Promise<void> {
     if (!this.room) return;
     if (this.room.circuitState === "open") return;
 
-    const mentionSet = new Set(params.mentions.map((m) => m.toLowerCase()));
+    const mentionOrderMap = new Map<string, number>();
+    params.mentions.forEach((m, idx) => {
+      const lower = m.toLowerCase();
+      if (!mentionOrderMap.has(lower)) {
+        mentionOrderMap.set(lower, idx);
+      }
+    });
 
-    for (const runtime of this.agents.values()) {
+    const orderedRuntimes = Array.from(this.agents.values()).sort((a, b) => {
+      const aRank = mentionOrderMap.get(a.meta.handle.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+      const bRank = mentionOrderMap.get(b.meta.handle.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+      return aRank - bRank;
+    });
+
+    for (const runtime of orderedRuntimes) {
       if (params.sourceAgentId && runtime.meta.agentId === params.sourceAgentId) {
         continue; // Never self-trigger
       }
       if (runtime.activeRoomTurnId) continue;
 
-      const explicitlyMentioned = mentionSet.has(runtime.meta.handle.toLowerCase());
+      const explicitlyMentioned = mentionOrderMap.has(runtime.meta.handle.toLowerCase());
+      const eligibleForAutonomous =
+        this.room.config.speakingMode === "autonomous" &&
+        params.mentions.length === 0 &&
+        !params.isAgentTriggered;
+
+      if (runtime.activeDmMessageId || runtime.activeDmPromise) {
+        if (explicitlyMentioned) {
+          runtime.deferredRoomTrigger = params;
+        } else if (eligibleForAutonomous && !runtime.deferredRoomTrigger) {
+          runtime.deferredRoomTrigger = params;
+        }
+        continue;
+      }
+
       if (explicitlyMentioned) {
         this.relayClient.send({
           v: PROTOCOL_VERSION,
@@ -825,11 +1169,7 @@ export class DaemonController {
       }
 
       // Autonomous speaking mode (only when no explicit mention targeted another agent)
-      if (
-        this.room.config.speakingMode === "autonomous" &&
-        params.mentions.length === 0 &&
-        !params.isAgentTriggered
-      ) {
+      if (eligibleForAutonomous) {
         this.updateLocalAgentStatus(runtime, "triaging", "Evaluating relevance...");
         const decision = await this.triageGate.evaluate({
           agent: runtime.meta,
@@ -862,93 +1202,138 @@ export class DaemonController {
     triggeredByMessageId?: string,
   ): Promise<void> {
     if (!this.room) return;
-    const roomId = this.room.config.roomId;
     runtime.activeRoomTurnId = turnId;
-    const startedAt = Date.now();
-    let totalRedactedCount = 0;
-
-    const systemPrompt = buildRoomSystemPrompt({
-      agent: runtime.meta,
-      ownerDisplayName: this.displayName,
-      roomConfig: this.room.config,
-      onlineAgents: this.room.agents,
-      hasPrivateEscalationTool: true,
-    });
-
-    await this.ensureSessionStarted(runtime, systemPrompt);
-
-    const transcript = mergeRoomTranscript(this.room.messages, this.room.turns, 30);
-    const prompt = buildRoomTurnPrompt({
-      transcript,
-      triggerKind,
-      steerInstruction: runtime.pendingSteer?.instruction,
-      steerActorName: runtime.pendingSteer?.actorName,
-    });
-    const controlNote = runtime.pendingSteer
-      ? `Steered by ${runtime.pendingSteer.actorName}`
-      : undefined;
-    runtime.pendingSteer = null;
-
-    this.relayClient.send({
-      v: PROTOCOL_VERSION,
-      type: "agent.turn.start",
-      roomId,
-      turnId,
-      agentId: runtime.meta.agentId,
-      triggeredByMessageId,
-      triggerKind,
-    });
-    this.updateLocalAgentStatus(runtime, "thinking", "Investigating...");
-
-    const callbacks = this.createRoomAdapterCallbacks(runtime, roomId, turnId, (n) => {
-      totalRedactedCount += n;
-    });
-
-    const input: AdapterTurnInput = {
-      turnId,
-      prompt,
-      systemPrompt,
-      safetyMode: runtime.meta.safetyMode,
-    };
+    runtime.activeRoomControlNote = null;
 
     try {
-      const result = await runtime.adapter.sendTurn(input, callbacks);
-      const redactedFinal = runtime.redactor.redact(result.finalText || result.errorMessage || "");
-      const finalRedactedCount = Math.max(totalRedactedCount, redactedFinal.count);
-      const mentions = extractMentions(redactedFinal.text);
+      if (runtime.activeDmPromise) {
+        await runtime.activeDmPromise.catch(() => {});
+      }
+      if (!this.room || !this.agents.has(runtime.meta.agentId)) {
+        return;
+      }
+
+      const roomId = this.room.config.roomId;
+      const startedAt = Date.now();
+      let totalRedactedCount = 0;
+      let streamedSafeText = "";
+      const streamRedactor = runtime.redactor.createStream();
+
+      const systemPrompt = buildRoomSystemPrompt({
+        agent: runtime.meta,
+        ownerDisplayName: this.displayName,
+        roomConfig: this.room.config,
+        onlineAgents: this.room.agents,
+        hasPrivateEscalationTool: true,
+        workspacePath: runtime.meta.workspacePath,
+      });
+
+      await this.ensureSessionStarted(runtime, systemPrompt);
+
+      const transcript = mergeRoomTranscript(this.room.messages, this.room.turns, 30);
+      const prompt = buildRoomTurnPrompt({
+        transcript,
+        triggerKind,
+        steerInstruction: runtime.pendingSteer?.instruction,
+        steerActorName: runtime.pendingSteer?.actorName,
+      });
+      const controlNote = runtime.pendingSteer
+        ? `Steered by ${runtime.pendingSteer.actorName}`
+        : undefined;
+      runtime.pendingSteer = null;
 
       this.relayClient.send({
         v: PROTOCOL_VERSION,
-        type: "agent.turn.end",
+        type: "agent.turn.start",
         roomId,
         turnId,
         agentId: runtime.meta.agentId,
-        finalText: redactedFinal.text,
-        status: result.status,
-        mentions,
-        totalRedactedCount: finalRedactedCount,
-        durationMs: Date.now() - startedAt,
-        controlNote,
+        triggeredByMessageId,
+        triggerKind,
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.relayClient.send({
-        v: PROTOCOL_VERSION,
-        type: "agent.turn.end",
+      this.updateLocalAgentStatus(runtime, "thinking", "Investigating...");
+
+      const callbacks = this.createRoomAdapterCallbacks(
+        runtime,
         roomId,
         turnId,
-        agentId: runtime.meta.agentId,
-        finalText: `Agent error: ${runtime.redactor.redact(message).text}`,
-        status: "error",
-        mentions: [],
-        totalRedactedCount,
-        durationMs: Date.now() - startedAt,
-      });
+        streamRedactor,
+        (count, emittedText) => {
+          totalRedactedCount += count;
+          streamedSafeText += emittedText;
+        },
+      );
+
+      const images = await this.collectImagesForRoomTurn(triggeredByMessageId);
+
+      const input: AdapterTurnInput = {
+        turnId,
+        prompt,
+        systemPrompt,
+        safetyMode: runtime.meta.safetyMode,
+        ...(images.length > 0 ? { images } : {}),
+      };
+
+      try {
+        const result = await runtime.adapter.sendTurn(input, callbacks);
+        const tail = streamRedactor.flush();
+        if (tail.text) {
+          totalRedactedCount += tail.count;
+          streamedSafeText += tail.text;
+          this.relayClient.send({
+            v: PROTOCOL_VERSION,
+            type: "agent.turn.delta",
+            roomId,
+            turnId,
+            agentId: runtime.meta.agentId,
+            textDelta: tail.text,
+            redactedCount: tail.count,
+          });
+        }
+        const rawFinal = result.finalText || result.errorMessage || "";
+        const redactedFinal = runtime.redactor.redact(rawFinal);
+        const finalRedactedCount = Math.max(totalRedactedCount, redactedFinal.count);
+        const finalText = redactedFinal.text || streamedSafeText;
+        const mentions = extractMentions(finalText);
+        const finalControlNote = runtime.activeRoomControlNote ?? controlNote;
+
+        this.relayClient.send({
+          v: PROTOCOL_VERSION,
+          type: "agent.turn.end",
+          roomId,
+          turnId,
+          agentId: runtime.meta.agentId,
+          finalText,
+          status: result.status,
+          mentions,
+          totalRedactedCount: finalRedactedCount,
+          durationMs: Date.now() - startedAt,
+          controlNote: finalControlNote,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.relayClient.send({
+          v: PROTOCOL_VERSION,
+          type: "agent.turn.end",
+          roomId,
+          turnId,
+          agentId: runtime.meta.agentId,
+          finalText: `Agent error: ${runtime.redactor.redact(message).text}`,
+          status: "error",
+          mentions: [],
+          totalRedactedCount,
+          durationMs: Date.now() - startedAt,
+          controlNote: runtime.activeRoomControlNote ?? controlNote,
+        });
+      }
     } finally {
       if (runtime.activeRoomTurnId === turnId) {
         runtime.activeRoomTurnId = null;
       }
-      this.updateLocalAgentStatus(runtime, "idle");
+      runtime.activeRoomControlNote = null;
+      if (this.agents.has(runtime.meta.agentId)) {
+        this.updateLocalAgentStatus(runtime, "idle");
+      }
     }
   }
 
@@ -1014,7 +1399,34 @@ export class DaemonController {
       return;
     }
 
-    // Steer: interrupt active turn (if running), wait for its turn.end to flush, then request steered floor
+    // Prefer native mid-turn steer (e.g. Codex `turn/steer`) when adapter supports it
+    if (runtime.activeRoomTurnId) {
+      const steeredNatively =
+        (await runtime.adapter
+          .tryNativeSteer?.(runtime.activeRoomTurnId, envelope.payload.instruction)
+          .catch(() => false)) ?? false;
+      if (steeredNatively) {
+        const safeInstruction = runtime.redactor.redact(envelope.payload.instruction).text;
+        runtime.activeRoomControlNote = `Steered by ${envelope.actorDisplayName}`;
+        this.relayClient.send({
+          v: PROTOCOL_VERSION,
+          type: "agent.turn.activity",
+          roomId: envelope.roomId,
+          turnId: runtime.activeRoomTurnId,
+          agentId: runtime.meta.agentId,
+          step: {
+            stepId: `steer_${crypto.randomUUID().slice(0, 8)}`,
+            toolName: "Steer",
+            summary: `Steered by ${envelope.actorDisplayName}: ${safeInstruction.slice(0, 180)}`,
+            status: "done",
+            startedAt: Date.now(),
+          },
+        });
+        return;
+      }
+    }
+
+    // Fallback: interrupt active turn (if running), wait for its turn.end to flush, then request steered floor
     runtime.pendingSteer = {
       instruction: envelope.payload.instruction,
       actorName: envelope.actorDisplayName,
@@ -1041,9 +1453,55 @@ export class DaemonController {
     });
   }
 
-  private async runPrivateDmTurn(agentId: string, ownerText: string): Promise<void> {
+  private async materializeImageAttachments(
+    atts: ChatAttachment[],
+    scope: "room" | "dm",
+  ): Promise<AdapterImageInput[]> {
+    const out: AdapterImageInput[] = [];
+    for (const att of atts) {
+      if (att.kind !== "image" || !isSupportedVisionMime(att.mimeType)) continue;
+      if (out.length >= 4) break;
+      const loaded = await this.handleLocalAttachmentDownload(att.id, scope).catch(() => null);
+      if (!loaded) continue;
+      out.push({
+        attachmentId: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        localPath: loaded.localPath,
+        dataBase64: loaded.data.toString("base64"),
+      });
+    }
+    return out;
+  }
+
+  private async collectImagesForRoomTurn(
+    triggeredByMessageId?: string,
+  ): Promise<AdapterImageInput[]> {
+    if (!this.room) return [];
+    let targetMsg = triggeredByMessageId
+      ? this.room.messages.find((m) => m.id === triggeredByMessageId)
+      : undefined;
+    if (!targetMsg) {
+      for (let i = this.room.messages.length - 1; i >= Math.max(0, this.room.messages.length - 3); i--) {
+        const candidate = this.room.messages[i];
+        if (candidate?.attachments?.some((a) => a.kind === "image")) {
+          targetMsg = candidate;
+          break;
+        }
+      }
+    }
+    if (!targetMsg?.attachments?.length) return [];
+    return this.materializeImageAttachments(targetMsg.attachments, "room");
+  }
+
+  private async runPrivateDmTurn(
+    agentId: string,
+    ownerText: string,
+    attachments: ChatAttachment[] = [],
+  ): Promise<void> {
     const runtime = this.agents.get(agentId);
     if (!runtime) return;
+    if (!ownerText.trim() && attachments.length === 0) return;
 
     if (runtime.activeRoomTurnId) {
       this.toast(
@@ -1053,73 +1511,135 @@ export class DaemonController {
       return;
     }
 
-    const ownerMsg: PrivateDmMessage = {
-      id: `dm_${crypto.randomUUID()}`,
-      agentId,
-      role: "owner",
-      text: ownerText,
-      createdAt: Date.now(),
-    };
-    this.db.saveDmMessage(ownerMsg);
-    this.options.broadcastUi({ type: "local.dm.message", message: ownerMsg });
+    if (runtime.activeDmMessageId || runtime.activeDmPromise) {
+      this.toast("warning", `@${runtime.meta.handle} is already answering a private DM.`);
+      return;
+    }
 
     const replyId = `dm_${crypto.randomUUID()}`;
     runtime.activeDmMessageId = replyId;
 
-    const systemPrompt = this.room
-      ? buildRoomSystemPrompt({
-          agent: runtime.meta,
-          ownerDisplayName: this.displayName,
-          roomConfig: this.room.config,
-          onlineAgents: this.room.agents,
-          hasPrivateEscalationTool: false,
-        })
-      : `You are @${runtime.meta.handle}, a local coding agent in a private 1:1 DM with your owner ${this.displayName}.`;
+    const dmPromise = (async () => {
+      const ownerMsg: PrivateDmMessage = {
+        id: `dm_${crypto.randomUUID()}`,
+        agentId,
+        role: "owner",
+        text: ownerText,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        createdAt: Date.now(),
+      };
+      this.db.saveDmMessage(ownerMsg);
+      this.options.broadcastUi({ type: "local.dm.message", message: ownerMsg });
 
-    await this.ensureSessionStarted(runtime, systemPrompt);
+      const systemPrompt = this.room
+        ? buildRoomSystemPrompt({
+            agent: runtime.meta,
+            ownerDisplayName: this.displayName,
+            roomConfig: this.room.config,
+            onlineAgents: this.room.agents,
+            hasPrivateEscalationTool: false,
+            workspacePath: runtime.meta.workspacePath,
+          })
+        : `You are @${runtime.meta.handle}, a local coding agent in a private 1:1 DM with your owner ${this.displayName}. Your local workspace root directory is "${runtime.meta.workspacePath}". Always inspect files and run commands inside this directory.`;
 
-    const recentRoomTranscript = this.room
-      ? mergeRoomTranscript(this.room.messages, this.room.turns, 8)
-      : [];
-    const prompt = buildPrivateDmPrompt({
-      ownerDisplayName: this.displayName,
-      ownerMessage: ownerText,
-      recentRoomTranscript,
-    });
+      await this.ensureSessionStarted(runtime, systemPrompt);
 
-    let streamed = "";
-    try {
-      const result = await runtime.adapter.sendTurn(
-        {
-          turnId: replyId,
-          prompt,
-          systemPrompt,
-          safetyMode: runtime.meta.safetyMode,
-          isPrivateDm: true,
-        },
-        {
-          onActivity: () => {
-            // Private DM tool activity stays strictly local
+      const attachmentParts: string[] = [];
+      for (const att of attachments) {
+        if (att.kind === "image") {
+          attachmentParts.push(`[Attached image: ${att.name} (${att.mimeType})]`);
+        } else if (att.kind === "text") {
+          const loaded = await this.handleLocalAttachmentDownload(att.id, "dm");
+          const body = loaded ? loaded.data.toString("utf8").slice(0, 8000) : att.textPreview ?? "";
+          attachmentParts.push(`[Attached text file: ${att.name}]\n\`\`\`\n${body}\n\`\`\``);
+        } else {
+          attachmentParts.push(
+            `[Attached file: ${att.name} (${att.mimeType}, ${att.sizeBytes} bytes)]`,
+          );
+        }
+      }
+      const promptOwnerMessage = [ownerText.trim(), ...attachmentParts].filter(Boolean).join("\n\n");
+      const dmImages = await this.materializeImageAttachments(attachments, "dm");
+
+      const recentRoomTranscript = this.room
+        ? mergeRoomTranscript(this.room.messages, this.room.turns, 8)
+        : [];
+      const prompt = buildPrivateDmPrompt({
+        ownerDisplayName: this.displayName,
+        ownerMessage: promptOwnerMessage,
+        recentRoomTranscript,
+      });
+
+      this.options.broadcastUi({
+        type: "local.dm.turn.start",
+        agentId,
+        messageId: replyId,
+      });
+
+      let streamed = "";
+      const steps: TurnActivityStep[] = [];
+      let status: "completed" | "interrupted" | "error" = "completed";
+      let finalText = "";
+
+      try {
+        const result = await runtime.adapter.sendTurn(
+          {
+            turnId: replyId,
+            prompt,
+            systemPrompt,
+            safetyMode: runtime.meta.safetyMode,
+            isPrivateDm: true,
+            ...(dmImages.length > 0 ? { images: dmImages } : {}),
           },
-          onTextDelta: (delta) => {
-            streamed += delta;
-            this.options.broadcastUi({
-              type: "local.dm.delta",
-              agentId,
-              messageId: replyId,
-              textDelta: delta,
-            });
+          {
+            onActivity: (step) => {
+              // Private DM tool activity stays strictly local
+              const idx = steps.findIndex((s) => s.stepId === step.stepId);
+              if (idx >= 0) steps[idx] = step;
+              else steps.push(step);
+              this.options.broadcastUi({
+                type: "local.dm.activity",
+                agentId,
+                messageId: replyId,
+                step,
+              });
+            },
+            onTextDelta: (delta) => {
+              streamed += delta;
+              this.options.broadcastUi({
+                type: "local.dm.delta",
+                agentId,
+                messageId: replyId,
+                textDelta: delta,
+              });
+            },
+            requestApproval: (req) => this.requestLocalApproval(runtime, req),
           },
-          requestApproval: (req) => this.requestLocalApproval(runtime, req),
-        },
-      );
+        );
 
-      const finalText = result.finalText || streamed || result.errorMessage || "(no output)";
+        status =
+          result.status === "interrupted"
+            ? "interrupted"
+            : result.status === "error"
+              ? "error"
+              : "completed";
+        finalText =
+          result.finalText ||
+          streamed ||
+          result.errorMessage ||
+          (status === "interrupted" ? "(interrupted by owner)" : "(no output)");
+      } catch (err) {
+        status = "error";
+        finalText = streamed || `Agent error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
       const agentMsg: PrivateDmMessage = {
         id: replyId,
         agentId,
         role: "agent",
         text: finalText,
+        steps: steps.length > 0 ? steps : undefined,
+        status,
         createdAt: Date.now(),
       };
       this.db.saveDmMessage(agentMsg);
@@ -1128,9 +1648,173 @@ export class DaemonController {
         agentId,
         messageId: replyId,
         finalText,
+        steps: steps.length > 0 ? steps : undefined,
+        status,
       });
+    })();
+
+    runtime.activeDmPromise = dmPromise;
+    try {
+      await dmPromise;
     } finally {
-      runtime.activeDmMessageId = null;
+      if (runtime.activeDmMessageId === replyId) {
+        runtime.activeDmMessageId = null;
+      }
+      if (runtime.activeDmPromise === dmPromise) {
+        runtime.activeDmPromise = null;
+      }
+      const deferred = runtime.deferredRoomTrigger;
+      runtime.deferredRoomTrigger = null;
+      if (deferred && this.room && this.agents.has(agentId)) {
+        void this.evaluateTriggersForMessage(deferred);
+      }
+    }
+  }
+
+  private async runDmSummarizeForGroup(
+    requestId: string,
+    agentId: string,
+    sourceText: string,
+  ): Promise<void> {
+    const runtime = this.agents.get(agentId);
+    if (!runtime) {
+      this.options.broadcastUi({
+        type: "local.dm.summarize.result",
+        requestId,
+        agentId,
+        ok: false,
+        error: "Local agent is no longer mounted.",
+      });
+      return;
+    }
+
+    if (runtime.activeRoomTurnId || runtime.activeDmMessageId || runtime.activeDmPromise) {
+      this.options.broadcastUi({
+        type: "local.dm.summarize.result",
+        requestId,
+        agentId,
+        ok: false,
+        error: `@${runtime.meta.handle} is currently busy; wait for the current turn to finish.`,
+      });
+      return;
+    }
+
+    const turnId = `sum_${requestId}`;
+    runtime.activeDmMessageId = turnId;
+
+    const sumPromise = (async () => {
+      try {
+        const systemPrompt = this.room
+          ? buildRoomSystemPrompt({
+              agent: runtime.meta,
+              ownerDisplayName: this.displayName,
+              roomConfig: this.room.config,
+              onlineAgents: this.room.agents,
+              hasPrivateEscalationTool: false,
+              workspacePath: runtime.meta.workspacePath,
+            })
+          : `You are @${runtime.meta.handle}, helping your owner ${this.displayName} prepare a clean group summary.`;
+
+        await this.ensureSessionStarted(runtime, systemPrompt);
+
+        const prompt = [
+          "[LOCAL DRAFT HELPER — NOT POSTED TO GROUP ROOM]",
+          "Rewrite the private note below into a concise, technical, secret-free group room update.",
+          "Include only concrete root-cause findings, file/line references, and actionable next steps or @mentions.",
+          "Never include raw secrets, credentials, or private owner instructions.",
+          "",
+          "Private note to summarize:",
+          sourceText,
+        ].join("\n");
+
+        let streamed = "";
+        const result = await runtime.adapter.sendTurn(
+          {
+            turnId,
+            prompt,
+            systemPrompt,
+            safetyMode: "read_only",
+            isPrivateDm: true,
+          },
+          {
+            onActivity: () => {},
+            onTextDelta: (delta) => {
+              streamed += delta;
+            },
+            requestApproval: async () => ({
+              approved: false,
+              reason: "Read-only draft summarization",
+            }),
+          },
+        );
+
+        if (result.status === "error") {
+          this.options.broadcastUi({
+            type: "local.dm.summarize.result",
+            requestId,
+            agentId,
+            ok: false,
+            error: result.errorMessage ?? "Failed to summarize draft.",
+          });
+          return;
+        }
+        if (result.status === "interrupted") {
+          this.options.broadcastUi({
+            type: "local.dm.summarize.result",
+            requestId,
+            agentId,
+            ok: false,
+            error: "Draft summarization was interrupted.",
+          });
+          return;
+        }
+
+        const rawSummary = (result.finalText || streamed).trim();
+        if (!rawSummary) {
+          this.options.broadcastUi({
+            type: "local.dm.summarize.result",
+            requestId,
+            agentId,
+            ok: false,
+            error: "Agent returned an empty summary.",
+          });
+          return;
+        }
+
+        const safeSummary = runtime.redactor.redact(rawSummary).text;
+        this.options.broadcastUi({
+          type: "local.dm.summarize.result",
+          requestId,
+          agentId,
+          ok: true,
+          summaryText: safeSummary,
+        });
+      } catch (err) {
+        this.options.broadcastUi({
+          type: "local.dm.summarize.result",
+          requestId,
+          agentId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+
+    runtime.activeDmPromise = sumPromise;
+    try {
+      await sumPromise;
+    } finally {
+      if (runtime.activeDmMessageId === turnId) {
+        runtime.activeDmMessageId = null;
+      }
+      if (runtime.activeDmPromise === sumPromise) {
+        runtime.activeDmPromise = null;
+      }
+      const deferred = runtime.deferredRoomTrigger;
+      runtime.deferredRoomTrigger = null;
+      if (deferred && this.room && this.agents.has(agentId)) {
+        void this.evaluateTriggersForMessage(deferred);
+      }
     }
   }
 
@@ -1138,7 +1822,8 @@ export class DaemonController {
     runtime: MountedAgentRuntime,
     roomId: string,
     turnId: string,
-    addRedacted: (count: number) => void,
+    streamRedactor: StreamingSecretRedactor,
+    onSafeDelta: (redactedCount: number, emittedText: string) => void,
   ): AdapterCallbacks {
     return {
       onStatus: (status, detail) => {
@@ -1147,7 +1832,7 @@ export class DaemonController {
       },
       onActivity: (step) => {
         const redactedSummary = runtime.redactor.redact(step.summary);
-        addRedacted(redactedSummary.count);
+        onSafeDelta(redactedSummary.count, "");
         this.relayClient.send({
           v: PROTOCOL_VERSION,
           type: "agent.turn.activity",
@@ -1161,8 +1846,9 @@ export class DaemonController {
         });
       },
       onTextDelta: (delta) => {
-        const redacted = runtime.redactor.redact(delta);
-        addRedacted(redacted.count);
+        const redacted = streamRedactor.push(delta);
+        if (!redacted.text) return;
+        onSafeDelta(redacted.count, redacted.text);
         this.relayClient.send({
           v: PROTOCOL_VERSION,
           type: "agent.turn.delta",
@@ -1182,6 +1868,38 @@ export class DaemonController {
           contextSummary: req.contextSummary,
         }),
     };
+  }
+
+  private cancelPendingForAgent(
+    agentId: string,
+    reason: string,
+    onlyRoomEscalations: boolean = false,
+  ): void {
+    for (const [approvalId, pending] of Array.from(this.pendingApprovals.entries())) {
+      if (pending.request.agentId !== agentId) continue;
+      clearTimeout(pending.timer);
+      this.pendingApprovals.delete(approvalId);
+      pending.resolve({ approved: false, reason });
+      this.options.broadcastUi({
+        type: "local.approval.resolved",
+        approvalId,
+        decision: "deny",
+      });
+    }
+
+    for (const [escalationId, pending] of Array.from(this.pendingEscalations.entries())) {
+      if (pending.request.agentId !== agentId) continue;
+      if (onlyRoomEscalations && !pending.request.roomTurnId) continue;
+      clearTimeout(pending.timer);
+      this.pendingEscalations.delete(escalationId);
+      pending.resolve(reason);
+      this.options.broadcastUi({
+        type: "local.dm.escalation.resolved",
+        escalationId,
+        agentId,
+        replyText: reason,
+      });
+    }
   }
 
   private requestLocalApproval(
@@ -1232,16 +1950,59 @@ export class DaemonController {
       workspacePath: runtime.meta.workspacePath,
       safetyMode: runtime.meta.safetyMode,
       systemPrompt,
+      model: runtime.meta.model,
+      reasoningEffort: runtime.meta.reasoningEffort,
       ownerMcp: mcpBridge,
+      onMetadata: (metaUpdate) => {
+        const nextVendor = metaUpdate.vendor ?? runtime.meta.vendor;
+        const nextModel = metaUpdate.model ?? runtime.meta.model;
+        const nextEffort = metaUpdate.reasoningEffort ?? runtime.meta.reasoningEffort;
+        if (
+          nextVendor === runtime.meta.vendor &&
+          nextModel === runtime.meta.model &&
+          nextEffort === runtime.meta.reasoningEffort
+        ) {
+          return;
+        }
+        runtime.meta = {
+          ...runtime.meta,
+          vendor: nextVendor,
+          model: nextModel,
+          reasoningEffort: nextEffort,
+        };
+        this.db.saveAgentPreset(this.buildPresetFromMeta(runtime.meta));
+        this.options.broadcastUi({
+          type: "local.presets.updated",
+          savedPresets: this.db.listAgentPresets(),
+        });
+        this.broadcastMountedAgents();
+        if (this.room) {
+          this.relayClient.send({
+            v: PROTOCOL_VERSION,
+            type: "agent.update",
+            roomId: this.room.config.roomId,
+            agentId: runtime.meta.agentId,
+            vendor: nextVendor,
+            model: nextModel,
+            reasoningEffort: nextEffort,
+          });
+        }
+      },
     });
     runtime.sessionStarted = true;
   }
 
   private buildOwnerMcpBridge(agentId: string): OwnerMcpBridgeConfig {
-    const jsPath = path.join(currentDir, "mcp", "owner-dm-mcp.js");
+    const jsCandidates = [
+      path.join(currentDir, "mcp", "owner-dm-mcp.js"),
+      path.resolve(currentDir, "../dist/mcp/owner-dm-mcp.js"),
+    ];
+    const jsPath = jsCandidates.find((p) => fs.existsSync(p));
+    const tsPath = path.join(currentDir, "mcp", "owner-dm-mcp.ts");
+    const useTs = !jsPath && fs.existsSync(tsPath);
     return {
       command: process.execPath,
-      args: [jsPath],
+      args: useTs ? ["--import", "tsx", tsPath] : [jsPath ?? jsCandidates[0]!],
       env: {
         CYBER_CHAT_ESCALATION_URL: `${this.options.getLocalHttpUrl()}/internal/escalate`,
         CYBER_CHAT_INTERNAL_TOKEN: this.options.internalToken,
@@ -1269,6 +2030,9 @@ export class DaemonController {
       ownerMemberId: this.identity.memberId,
       handle: meta.handle,
       provider: meta.provider,
+      vendor: meta.vendor,
+      model: meta.model,
+      reasoningEffort: meta.reasoningEffort,
       repoName: meta.repoName,
       repoSummary: meta.repoSummary,
       status: meta.status,
@@ -1308,7 +2072,7 @@ export class DaemonController {
     const secrets = new Set<string>();
     for (const runtime of this.agents.values()) {
       if (runtime.meta.envRedactionEnabled) {
-        for (const s of loadEnvSecretsFromWorkspace(runtime.meta.workspacePath)) {
+        for (const s of runtime.redactor.getExactSecrets()) {
           secrets.add(s);
         }
       }
@@ -1321,6 +2085,195 @@ export class DaemonController {
       type: "local.agents.updated",
       mountedAgents: Array.from(this.agents.values()).map((a) => a.meta),
     });
+  }
+
+  private expandWorkspacePath(rawPath: string): string {
+    const trimmed = rawPath.trim() || ".";
+    if (trimmed === "~") return os.homedir();
+    if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+      return path.resolve(os.homedir(), trimmed.slice(2));
+    }
+    return path.resolve(trimmed);
+  }
+
+  private buildPresetFromMeta(meta: LocalMountedAgent): SavedAgentPreset {
+    const hash = crypto
+      .createHash("sha256")
+      .update(`${meta.handle.toLowerCase()}::${meta.workspacePath}`)
+      .digest("hex")
+      .slice(0, 12);
+    return {
+      presetId: `pst_${hash}`,
+      handle: meta.handle,
+      provider: meta.provider,
+      vendor: meta.vendor,
+      model: meta.model,
+      reasoningEffort: meta.reasoningEffort,
+      workspacePath: meta.workspacePath,
+      repoName: meta.repoName,
+      repoSummary: meta.repoSummary,
+      keywords: meta.keywords,
+      interruptPolicy: meta.interruptPolicy,
+      interruptAllowlist: meta.interruptAllowlist,
+      safetyMode: meta.safetyMode,
+      envRedactionEnabled: meta.envRedactionEnabled,
+      updatedAt: Date.now(),
+    };
+  }
+
+  private listLocalDirectories(
+    requestId: string,
+    rawTargetPath?: string,
+  ): Extract<DaemonToUiMessage, { type: "local.fs.list_dirs.result" }> {
+    let resolved = rawTargetPath?.trim()
+      ? this.expandWorkspacePath(rawTargetPath)
+      : process.cwd();
+    try {
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        const parentFallback = path.dirname(resolved);
+        if (fs.existsSync(parentFallback) && fs.statSync(parentFallback).isDirectory()) {
+          resolved = parentFallback;
+        } else {
+          return {
+            type: "local.fs.list_dirs.result",
+            requestId,
+            currentPath: resolved,
+            parentPath: parentFallback !== resolved ? parentFallback : null,
+            isGitRepo: false,
+            suggestedRepoName: path.basename(resolved) || "workspace",
+            entries: [],
+            error: `Directory not accessible: ${resolved}`,
+          };
+        }
+      }
+      const dirents = fs.readdirSync(resolved, { withFileTypes: true });
+      const entries: DirectoryEntry[] = dirents
+        .filter((d) => d.isDirectory() && !d.name.startsWith(".") && d.name !== "node_modules")
+        .map((d) => {
+          const entryPath = path.join(resolved, d.name);
+          return {
+            name: d.name,
+            path: entryPath,
+            isGitRepo: fs.existsSync(path.join(entryPath, ".git")),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 200);
+
+      const parent = path.dirname(resolved);
+      return {
+        type: "local.fs.list_dirs.result",
+        requestId,
+        currentPath: resolved,
+        parentPath: parent !== resolved ? parent : null,
+        isGitRepo: fs.existsSync(path.join(resolved, ".git")),
+        suggestedRepoName: path.basename(resolved) || "workspace",
+        entries,
+      };
+    } catch (err) {
+      const parent = path.dirname(resolved);
+      return {
+        type: "local.fs.list_dirs.result",
+        requestId,
+        currentPath: resolved,
+        parentPath: parent !== resolved ? parent : null,
+        isGitRepo: false,
+        suggestedRepoName: path.basename(resolved) || "workspace",
+        entries: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async pickLocalDirectory(
+    requestId: string,
+    rawInitialPath?: string,
+  ): Promise<Extract<DaemonToUiMessage, { type: "local.fs.pick_dir.result" }>> {
+    let defaultDir = os.homedir();
+    if (rawInitialPath?.trim()) {
+      const candidate = this.expandWorkspacePath(rawInitialPath);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        defaultDir = candidate;
+      }
+    }
+
+    try {
+      let chosenRaw = "";
+      if (process.platform === "darwin") {
+        const script = [
+          "on run argv",
+          "set startPath to POSIX file (item 1 of argv)",
+          'set chosenFolder to choose folder with prompt "Select Local Repository Folder for Cyber-Chat" default location startPath',
+          "return POSIX path of chosenFolder",
+          "end run",
+        ].join("\n");
+        const { stdout } = await execFileAsync("osascript", ["-e", script, "--", defaultDir], {
+          timeout: 120_000,
+        });
+        chosenRaw = stdout.trim();
+      } else if (process.platform === "win32") {
+        const psScript = [
+          "Add-Type -AssemblyName System.Windows.Forms",
+          "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+          "$d.Description = 'Select Local Repository Folder for Cyber-Chat'",
+          `$d.SelectedPath = '${defaultDir.replace(/'/g, "''")}'`,
+          "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }",
+        ].join("; ");
+        const { stdout } = await execFileAsync(
+          "powershell",
+          ["-NoProfile", "-STA", "-Command", psScript],
+          { timeout: 120_000 },
+        );
+        chosenRaw = stdout.trim();
+        if (!chosenRaw) {
+          return { type: "local.fs.pick_dir.result", requestId, canceled: true };
+        }
+      } else {
+        const { stdout } = await execFileAsync(
+          "zenity",
+          [
+            "--file-selection",
+            "--directory",
+            "--title=Select Local Repository Folder for Cyber-Chat",
+            `--filename=${defaultDir.endsWith("/") ? defaultDir : `${defaultDir}/`}`,
+          ],
+          { timeout: 120_000 },
+        );
+        chosenRaw = stdout.trim();
+      }
+
+      if (!chosenRaw) {
+        return { type: "local.fs.pick_dir.result", requestId, canceled: true };
+      }
+
+      const selectedPath =
+        chosenRaw.length > 1 ? chosenRaw.replace(/[/\\]+$/, "") : chosenRaw;
+      return {
+        type: "local.fs.pick_dir.result",
+        requestId,
+        canceled: false,
+        selectedPath,
+        suggestedRepoName: path.basename(selectedPath) || "workspace",
+        isGitRepo: fs.existsSync(path.join(selectedPath, ".git")),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const stderr =
+        typeof err === "object" && err && "stderr" in err ? String((err as { stderr: unknown }).stderr) : "";
+      const combined = `${msg}\n${stderr}`;
+      if (/User canceled|-128|status 1/i.test(combined) && process.platform !== "darwin") {
+        return { type: "local.fs.pick_dir.result", requestId, canceled: true };
+      }
+      if (/User canceled|-128/i.test(combined)) {
+        return { type: "local.fs.pick_dir.result", requestId, canceled: true };
+      }
+      return {
+        type: "local.fs.pick_dir.result",
+        requestId,
+        canceled: false,
+        error: msg,
+      };
+    }
   }
 
   private toast(level: "info" | "success" | "warning" | "error", message: string): void {

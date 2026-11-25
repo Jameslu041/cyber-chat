@@ -56,15 +56,18 @@
 
 ## 三、 待实现清单（Phase 2+ Backlog）
 
-### P0 — 近期体验打磨与工程完善
-- [ ] **指定同事白名单（`allowlist`）前端配置 UI**：协议与本地 `LocalAclGuard` 已支持，需在侧边栏补齐按成员勾选授权的交互界面
-- [ ] **本地配置持久化与快速恢复**：持久化已挂载 Agent 配置、最近加入的房间与昵称，重启 `cyber-chat` 后无需重新填写
-- [ ] **图形化本地目录选择器**：在 `MountAgentModal` 中增加本机目录浏览/自动补全接口，避免手动粘贴绝对路径
-- [ ] **输入框交互增强**：`@` 实时模糊补全浮层、多行换行（`Shift+Enter`）与快捷发送
-- [ ] **代码 Diff 渲染与语法高亮**：增强 `ApprovalModal` 与 `AgentTurnCard` 中的补丁对比和代码块展示
+### P0 — 近期体验打磨与工程完善（Milestone 1 已完成主体交付）
+
+> **Milestone 1 已交付补充能力**：流式脱敏与扩展凭证规则、只读 Shell 白名单/敏感路径加固、Relay `RELAY_ACCESS_TOKEN` Bearer 鉴权与超时/断线兜底、多 `@mention` 顺序仲裁、私聊工具追踪/中断与一键脱敏整理发布群聊草稿流、紧贴底部输入框的权限审批/提问停靠栏、左右分边我方蓝/对方灰气泡布局、以及图片/文件上传（含截图粘贴、拖拽、长文本折叠、引用回复、`/` 快捷指令与 Codex / Claude Code 多模态识图）。
+
+- [x] **指定同事白名单（`allowlist`）前端配置 UI**：协议、本地 `LocalAclGuard`、侧边栏与挂载弹窗已支持按成员勾选授权
+- [x] **本地配置持久化与快速恢复**：已持久化已挂载 Agent 预设、最近加入的房间与昵称，重启 `cyber-chat` 后自动恢复
+- [x] **图形化本地目录选择器**：`MountAgentModal` 已支持原生系统目录选择（macOS Finder / Windows / Linux）与目录浏览
+- [x] **输入框交互增强**：已支持 `@` 实时模糊补全浮层、多行换行（`Shift+Enter`）、粘贴截图/拖拽文件上传、长文本折叠、引用回复与 `/` 快捷指令面板
+- [x] **代码 Diff 渲染与语法高亮**：已增强 `ApprovalDock`、`AttachmentList` 与 `AgentTurnCard` 中的补丁对比和代码块展示
 - [ ] **适配器深度打磨**：
   - [ ] 升级工作区 `zod` 至 v4，消除 `@anthropic-ai/claude-agent-sdk` 的 peer dependency 警告
-  - [ ] 增加挂载时的模型选择 / 推理强度配置与真实 `ClaudeCodeAdapter` / `CodexAdapter` 断线重连恢复测试
+  - [x] 增加挂载时的模型选择 / 厂家 / 推理强度自动探测与运行时实时同步（Codex / Claude Code）
   - [ ] 支持本机查看原始未脱敏排查追踪抽屉（仅主人可见）
 
 ### P1 — Phase 2 生态扩展与托管部署

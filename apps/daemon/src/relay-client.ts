@@ -15,13 +15,17 @@ export interface RelayClientHooks {
   onAuthenticated: () => void;
 }
 
+export interface RelayClientOptions {
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+}
+
 export function httpToWsRelayUrl(relayUrl: string): string {
   const url = new URL(relayUrl);
   if (url.protocol === "http:") url.protocol = "ws:";
   if (url.protocol === "https:") url.protocol = "wss:";
-  if (!url.pathname || url.pathname === "/") {
-    url.pathname = "/ws";
-  }
+  const cleanPath = url.pathname.replace(/\/+$/, "");
+  url.pathname = cleanPath.endsWith("/ws") ? cleanPath : `${cleanPath}/ws`;
   return url.toString();
 }
 
@@ -40,14 +44,23 @@ export class RelayClient {
   private state: RelayConnectionState = "disconnected";
   private manualClose = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimeoutTimer: NodeJS.Timeout | null = null;
+  private lastActivityAt = 0;
   private reconnectAttempts = 0;
   private currentWsUrl: string | null = null;
   private displayName = "Developer";
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
 
   constructor(
     private readonly identity: LocalIdentity,
     private readonly hooks: RelayClientHooks,
-  ) {}
+    options?: RelayClientOptions,
+  ) {
+    this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? 25_000;
+    this.heartbeatTimeoutMs = options?.heartbeatTimeoutMs ?? 10_000;
+  }
 
   get connectionState(): RelayConnectionState {
     return this.state;
@@ -64,6 +77,7 @@ export class RelayClient {
 
   disconnect(): void {
     this.manualClose = true;
+    this.stopHeartbeat();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -86,6 +100,7 @@ export class RelayClient {
 
   private openSocket(): void {
     if (!this.currentWsUrl) return;
+    this.stopHeartbeat();
     this.setState("connecting");
     const ws = new WebSocket(this.currentWsUrl);
     this.ws = ws;
@@ -96,6 +111,15 @@ export class RelayClient {
         const parsed = RelayToDaemonMessageSchema.safeParse(json);
         if (!parsed.success) return;
         const msg = parsed.data;
+        this.lastActivityAt = Date.now();
+        if (this.heartbeatTimeoutTimer) {
+          clearTimeout(this.heartbeatTimeoutTimer);
+          this.heartbeatTimeoutTimer = null;
+        }
+
+        if (msg.type === "pong") {
+          return;
+        }
 
         if (msg.type === "auth.challenge") {
           const proof = signAuthChallenge(this.identity, msg.challenge, this.displayName);
@@ -110,6 +134,7 @@ export class RelayClient {
         if (msg.type === "auth.ok") {
           this.reconnectAttempts = 0;
           this.setState("connected");
+          this.startHeartbeat(ws);
           this.hooks.onAuthenticated();
           return;
         }
@@ -127,6 +152,7 @@ export class RelayClient {
     ws.on("close", () => {
       if (this.ws === ws) {
         this.ws = null;
+        this.stopHeartbeat();
       }
       if (this.manualClose) {
         this.setState("disconnected");
@@ -139,6 +165,36 @@ export class RelayClient {
         this.openSocket();
       }, delayMs);
     });
+  }
+
+  private startHeartbeat(ws: WebSocket): void {
+    this.stopHeartbeat();
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.lastActivityAt = Date.now();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      this.send({ v: PROTOCOL_VERSION, type: "ping", ts: Date.now() });
+      if (this.heartbeatTimeoutTimer) {
+        clearTimeout(this.heartbeatTimeoutTimer);
+      }
+      this.heartbeatTimeoutTimer = setTimeout(() => {
+        this.heartbeatTimeoutTimer = null;
+        if (this.ws === ws && Date.now() - this.lastActivityAt >= this.heartbeatTimeoutMs) {
+          ws.terminate();
+        }
+      }, this.heartbeatTimeoutMs);
+    }, this.heartbeatIntervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.heartbeatTimeoutTimer) {
+      clearTimeout(this.heartbeatTimeoutTimer);
+      this.heartbeatTimeoutTimer = null;
+    }
   }
 
   private setState(next: RelayConnectionState, error?: string): void {

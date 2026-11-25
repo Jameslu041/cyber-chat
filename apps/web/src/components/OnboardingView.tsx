@@ -1,18 +1,71 @@
-import React, { useState } from "react";
-import { Shield, Terminal, Users, ArrowRight, Sparkles, Plus } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Shield, Terminal, Users, ArrowRight, Sparkles, Plus, Clock, X } from "lucide-react";
+import type { RecentRoomEntry, SavedAgentPreset } from "@cyber-chat/protocol";
 import { useCyberChatStore } from "../store";
 
 export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
   onOpenMountModal,
 }) => {
-  const { defaultRelayUrl, displayName, detectedClis, mountedAgents, send } = useCyberChatStore();
+  const {
+    defaultRelayUrl,
+    displayName,
+    detectedClis,
+    mountedAgents,
+    savedPresets,
+    recentRooms,
+    send,
+  } = useCyberChatStore();
 
   const [tab, setTab] = useState<"create" | "join">("create");
   const [relayUrl, setRelayUrl] = useState(defaultRelayUrl);
+  const [relayAccessToken, setRelayAccessToken] = useState("");
   const [name, setName] = useState(displayName || "Developer");
+  const nameDirtyRef = useRef(false);
   const [roomName, setRoomName] = useState("Bug Triage Room");
   const [inviteInput, setInviteInput] = useState("");
   const [speakingMode, setSpeakingMode] = useState<"mention_only" | "autonomous">("mention_only");
+
+  useEffect(() => {
+    if (!nameDirtyRef.current && displayName) {
+      setName(displayName);
+    }
+  }, [displayName]);
+
+  const unmountedPresets = savedPresets.filter(
+    (p) =>
+      !mountedAgents.some(
+        (m) => m.handle.toLowerCase() === p.handle.toLowerCase() && m.workspacePath === p.workspacePath,
+      ),
+  );
+
+  const handleQuickMountPreset = (preset: SavedAgentPreset) => {
+    send({
+      type: "local.agent.mount",
+      handle: preset.handle,
+      provider: preset.provider,
+      model: preset.model,
+      reasoningEffort: preset.reasoningEffort,
+      workspacePath: preset.workspacePath,
+      repoName: preset.repoName,
+      repoSummary: preset.repoSummary,
+      keywords: preset.keywords,
+      interruptPolicy: preset.interruptPolicy,
+      interruptAllowlist: preset.interruptAllowlist,
+      safetyMode: preset.safetyMode,
+      envRedactionEnabled: preset.envRedactionEnabled,
+    });
+  };
+
+  const handleQuickRejoin = (entry: RecentRoomEntry) => {
+    setRelayUrl(entry.relayUrl);
+    send({
+      type: "local.room.join",
+      relayUrl: entry.relayUrl,
+      roomId: entry.roomId,
+      inviteCode: entry.inviteCode,
+      displayName: name.trim() || entry.displayName || "Developer",
+    });
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -20,6 +73,7 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
       send({
         type: "local.room.create",
         relayUrl: relayUrl.trim(),
+        relayAccessToken: relayAccessToken.trim() || undefined,
         roomName: roomName.trim() || "Cyber-Chat Room",
         displayName: name.trim() || "Developer",
         speakingMode,
@@ -101,12 +155,48 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
               {mountedAgents.map((ag) => (
                 <span
                   key={ag.agentId}
+                  title={ag.workspacePath}
                   className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 px-2.5 py-1 text-xs text-indigo-200"
                 >
                   <Sparkles className="w-3 h-3 text-indigo-400" />@{ag.handle}
-                  <span className="text-[10px] text-indigo-300/70">({ag.provider})</span>
+                  <span className="text-[10px] font-mono text-indigo-300/80">
+                    ({ag.vendor ?? ag.provider} · {ag.model ?? ag.provider}
+                    {ag.reasoningEffort ? ` · ⚡${ag.reasoningEffort}` : ""})
+                  </span>
                 </span>
               ))}
+            </div>
+          )}
+
+          {unmountedPresets.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-zinc-800/80">
+              <div className="text-[10.5px] text-zinc-500">Saved Presets (click to quick-mount):</div>
+              <div className="flex flex-wrap gap-1.5">
+                {unmountedPresets.map((preset) => (
+                  <div
+                    key={preset.presetId}
+                    className="inline-flex items-center rounded-md border border-zinc-700/80 bg-zinc-950/80 text-xs text-zinc-200 overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleQuickMountPreset(preset)}
+                      title={`${preset.provider} · ${preset.workspacePath}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 hover:bg-zinc-800 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3 text-indigo-400" />@{preset.handle}
+                      <span className="text-[10px] text-zinc-500">({preset.repoName})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => send({ type: "local.preset.delete", presetId: preset.presetId })}
+                      title="Remove saved preset"
+                      className="px-1.5 py-1 text-zinc-500 hover:text-rose-400 hover:bg-zinc-800/80 border-l border-zinc-800 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -146,7 +236,10 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
               <span className="text-xs font-medium text-zinc-400">Your Display Name</span>
               <input
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  nameDirtyRef.current = true;
+                  setName(e.target.value);
+                }}
                 required
                 placeholder="e.g. Alice"
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
@@ -165,29 +258,43 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
           </div>
 
           {tab === "create" ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-zinc-400">Room Name</span>
+                  <input
+                    value={roomName}
+                    onChange={(e) => setRoomName(e.target.value)}
+                    required
+                    placeholder="Checkout 500 Triage"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  />
+                </label>
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium text-zinc-400">Agent Speaking Mode</span>
+                  <select
+                    value={speakingMode}
+                    onChange={(e) =>
+                      setSpeakingMode(e.target.value as "mention_only" | "autonomous")
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  >
+                    <option value="mention_only">@Mention Mode (Recommended)</option>
+                    <option value="autonomous">Autonomous Triage Mode</option>
+                  </select>
+                </label>
+              </div>
               <label className="space-y-1.5 block">
-                <span className="text-xs font-medium text-zinc-400">Room Name</span>
+                <span className="text-xs font-medium text-zinc-400">
+                  Relay Access Token <span className="text-zinc-500">(optional)</span>
+                </span>
                 <input
-                  value={roomName}
-                  onChange={(e) => setRoomName(e.target.value)}
-                  required
-                  placeholder="Checkout 500 Triage"
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
+                  type="password"
+                  value={relayAccessToken}
+                  onChange={(e) => setRelayAccessToken(e.target.value)}
+                  placeholder="Required only if relay sets RELAY_ACCESS_TOKEN"
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm font-mono text-zinc-100 focus:border-indigo-500 focus:outline-none"
                 />
-              </label>
-              <label className="space-y-1.5 block">
-                <span className="text-xs font-medium text-zinc-400">Agent Speaking Mode</span>
-                <select
-                  value={speakingMode}
-                  onChange={(e) =>
-                    setSpeakingMode(e.target.value as "mention_only" | "autonomous")
-                  }
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-indigo-500 focus:outline-none"
-                >
-                  <option value="mention_only">@Mention Mode (Recommended)</option>
-                  <option value="autonomous">Autonomous Triage Mode</option>
-                </select>
               </label>
             </div>
           ) : (
@@ -214,6 +321,47 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>
+
+        {recentRooms.length > 0 && (
+          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 space-y-2.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
+              <Clock className="w-3.5 h-3.5 text-zinc-400" />
+              Recent Rooms
+            </div>
+            <div className="space-y-1.5">
+              {recentRooms.map((r) => (
+                <div
+                  key={r.roomId}
+                  className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-zinc-200 truncate">{r.roomName}</div>
+                    <div className="text-[10.5px] font-mono text-zinc-500 truncate">
+                      {r.roomId}:{r.inviteCode} · {r.relayUrl}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleQuickRejoin(r)}
+                      className="rounded-md bg-zinc-800 hover:bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-zinc-100 transition cursor-pointer"
+                    >
+                      Rejoin
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => send({ type: "local.recent_room.delete", roomId: r.roomId })}
+                      title="Remove from recent rooms"
+                      className="rounded-md p-1 text-zinc-500 hover:text-rose-400 hover:bg-zinc-900 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

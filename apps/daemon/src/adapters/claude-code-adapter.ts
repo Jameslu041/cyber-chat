@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { query, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   READONLY_CLAUDE_TOOLS,
   isReadOnlyShellCommand,
+  isSensitiveFilePath,
   type AdapterCallbacks,
   type AdapterSessionConfig,
   type AdapterTurnInput,
@@ -46,11 +47,54 @@ export class ClaudeCodeAgentAdapter implements AgentAdapter {
       };
     }
 
+    const childEnv: Record<string, string | undefined> = {
+      ...process.env,
+      PWD: this.config.workspacePath,
+    };
+    delete childEnv.INIT_CWD;
+
     try {
+      const images = input.images ?? [];
+      const queryPrompt: string | AsyncIterable<SDKUserMessage> =
+        images.length > 0
+          ? (async function* (): AsyncIterable<SDKUserMessage> {
+              yield {
+                type: "user",
+                parent_tool_use_id: null,
+                message: {
+                  role: "user",
+                  content: [
+                    ...images.map((img) => ({
+                      type: "image" as const,
+                      source: {
+                        type: "base64" as const,
+                        media_type: img.mimeType,
+                        data: img.dataBase64,
+                      },
+                    })),
+                    { type: "text" as const, text: input.prompt },
+                  ],
+                },
+              };
+            })()
+          : input.prompt;
+
       const stream = query({
-        prompt: input.prompt,
+        prompt: queryPrompt,
         options: {
           cwd: this.config.workspacePath,
+          env: childEnv,
+          ...(this.config.model ? { model: this.config.model } : {}),
+          ...(this.config.reasoningEffort
+            ? {
+                effort: this.config.reasoningEffort as
+                  | "low"
+                  | "medium"
+                  | "high"
+                  | "xhigh"
+                  | "max",
+              }
+            : {}),
           systemPrompt: input.systemPrompt,
           permissionMode: "default",
           includePartialMessages: true,
@@ -60,11 +104,18 @@ export class ClaudeCodeAgentAdapter implements AgentAdapter {
           canUseTool: async (toolName, toolInput) => {
             const stepId = `step_${crypto.randomUUID().slice(0, 8)}`;
             const startedAt = Date.now();
+            const inputObj = toolInput as Record<string, unknown>;
             const preview = JSON.stringify(toolInput, null, 2).slice(0, 2000);
-            const summary = summarizeClaudeTool(toolName, toolInput as Record<string, unknown>);
+            const summary = summarizeClaudeTool(toolName, inputObj);
+            const targetPath = String(inputObj.file_path ?? inputObj.path ?? "");
+            const sensitiveAccess =
+              (targetPath && isSensitiveFilePath(targetPath)) ||
+              (toolName === "Glob" &&
+                typeof inputObj.pattern === "string" &&
+                isSensitiveFilePath(inputObj.pattern));
 
-            // Always allow read-only tools & the private owner DM escalation tool
-            if (READONLY_CLAUDE_TOOLS.has(toolName)) {
+            // Allow read-only tools & private owner escalation, EXCEPT sensitive secret files
+            if (READONLY_CLAUDE_TOOLS.has(toolName) && !sensitiveAccess) {
               callbacks.onActivity({
                 stepId,
                 toolName,
@@ -73,6 +124,20 @@ export class ClaudeCodeAgentAdapter implements AgentAdapter {
                 startedAt,
               });
               return { behavior: "allow", updatedInput: toolInput };
+            }
+
+            if (sensitiveAccess && input.safetyMode === "read_only") {
+              callbacks.onActivity({
+                stepId,
+                toolName,
+                summary: `${summary} (blocked: sensitive path)`,
+                status: "denied",
+                startedAt,
+              });
+              return {
+                behavior: "deny",
+                message: "Access to sensitive secret file is blocked in Read-Only mode.",
+              };
             }
 
             // Read-only safe Bash commands allowed in read_only mode
@@ -141,6 +206,7 @@ export class ClaudeCodeAgentAdapter implements AgentAdapter {
         },
       });
 
+      let needsParagraphBreak = false;
       for await (const rawMessage of stream) {
         const msg = rawMessage as unknown as Record<string, unknown>;
 
@@ -148,14 +214,38 @@ export class ClaudeCodeAgentAdapter implements AgentAdapter {
           this.sessionId = msg.session_id;
         }
 
+        if (msg.type === "system" && msg.subtype === "init") {
+          const detectedModel = typeof msg.model === "string" ? msg.model : undefined;
+          this.config.onMetadata?.({
+            vendor: "Anthropic",
+            model: detectedModel ?? this.config.model,
+            reasoningEffort: this.config.reasoningEffort ?? "high",
+          });
+          continue;
+        }
+
         // Incremental text delta from stream_event
         if (msg.type === "stream_event") {
           const event = msg.event as Record<string, unknown> | undefined;
+          if (
+            event?.type === "message_start" &&
+            accumulatedText.length > 0 &&
+            !accumulatedText.endsWith("\n")
+          ) {
+            needsParagraphBreak = true;
+          }
           const delta = event?.delta as Record<string, unknown> | undefined;
           if (event?.type === "content_block_delta" && delta?.type === "text_delta" && typeof delta.text === "string") {
-            accumulatedText += delta.text;
+            let chunk = delta.text;
+            if (needsParagraphBreak) {
+              needsParagraphBreak = false;
+              if (!chunk.startsWith("\n")) {
+                chunk = `\n\n${chunk}`;
+              }
+            }
+            accumulatedText += chunk;
             callbacks.onStatus?.("streaming", "Writing response...");
-            callbacks.onTextDelta(delta.text);
+            callbacks.onTextDelta(chunk);
           }
           continue;
         }

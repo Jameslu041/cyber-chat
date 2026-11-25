@@ -4,9 +4,11 @@ import type {
   AgentCard,
   AgentStatus,
   AgentTurnRecord,
+  ChatAttachment,
   ChatMessage,
   CircuitState,
   MemberCard,
+  MessageReplyRef,
   RelayToDaemonMessage,
   RoomConfig,
   RoomSnapshot,
@@ -35,6 +37,17 @@ interface FloorCandidate {
   requestedAt: number;
 }
 
+interface MentionOrderEntry {
+  orderedAgentIds: string[];
+  grantedAgentIds: Set<string>;
+}
+
+interface PendingMentionGroup {
+  messageId: string;
+  candidates: Map<string, FloorCandidate>;
+  timer: NodeJS.Timeout | null;
+}
+
 export class RoomCoordinator {
   private config: RoomConfig;
   private readonly members = new Map<
@@ -53,13 +66,21 @@ export class RoomCoordinator {
 
   private readonly pendingBids = new Map<string, FloorCandidate>();
   private bidTimer: NodeJS.Timeout | null = null;
+  private floorTimer: NodeJS.Timeout | null = null;
+  private readonly floorTimeoutMs: number;
+  private readonly mentionOrderWindowMs: number;
   private readonly queuedRequests: FloorCandidate[] = [];
+  private readonly mentionOrders = new Map<string, MentionOrderEntry>();
+  private readonly pendingMentionGroups = new Map<string, PendingMentionGroup>();
 
   constructor(
     config: RoomConfig,
     private readonly store: RoomStore,
+    options?: { floorTimeoutMs?: number; mentionOrderWindowMs?: number },
   ) {
     this.config = config;
+    this.floorTimeoutMs = options?.floorTimeoutMs ?? 5 * 60_000;
+    this.mentionOrderWindowMs = options?.mentionOrderWindowMs ?? 350;
   }
 
   get roomId(): string {
@@ -169,7 +190,19 @@ export class RoomCoordinator {
     this.tryGrantNextQueued();
   }
 
-  registerAgent(conn: RelayClientConnection, agent: AgentCard): void {
+  registerAgent(conn: RelayClientConnection, agent: AgentCard): boolean {
+    const requestedLower = agent.handle.toLowerCase();
+    for (const [existingId, existing] of this.agents.entries()) {
+      if (existingId !== agent.agentId && existing.card.handle.toLowerCase() === requestedLower) {
+        conn.send({
+          v: PROTOCOL_VERSION,
+          type: "error",
+          code: "DUPLICATE_HANDLE",
+          message: `Agent handle @${agent.handle} is already in use in this room`,
+        });
+        return false;
+      }
+    }
     const normalized: AgentCard = {
       ...agent,
       ownerMemberId: conn.memberId,
@@ -181,12 +214,24 @@ export class RoomCoordinator {
       roomId: this.roomId,
       agent: normalized,
     });
+    return true;
   }
 
   updateAgent(
     memberId: string,
     agentId: string,
-    patch: Partial<Pick<AgentCard, "interruptPolicy" | "interruptAllowlist" | "safetyMode" | "repoSummary">>,
+    patch: Partial<
+      Pick<
+        AgentCard,
+        | "interruptPolicy"
+        | "interruptAllowlist"
+        | "safetyMode"
+        | "repoSummary"
+        | "vendor"
+        | "model"
+        | "reasoningEffort"
+      >
+    >,
   ): void {
     const entry = this.agents.get(agentId);
     if (!entry || entry.card.ownerMemberId !== memberId) return;
@@ -196,7 +241,23 @@ export class RoomCoordinator {
       interruptAllowlist: patch.interruptAllowlist ?? entry.card.interruptAllowlist,
       safetyMode: patch.safetyMode ?? entry.card.safetyMode,
       repoSummary: patch.repoSummary ?? entry.card.repoSummary,
+      vendor: patch.vendor ?? entry.card.vendor,
+      model: patch.model ?? entry.card.model,
+      reasoningEffort: patch.reasoningEffort ?? entry.card.reasoningEffort,
     };
+    if (
+      patch.vendor !== undefined ||
+      patch.model !== undefined ||
+      patch.reasoningEffort !== undefined
+    ) {
+      for (const turn of this.activeTurns.values()) {
+        if (turn.agentId === agentId) {
+          turn.vendor = entry.card.vendor;
+          turn.model = entry.card.model;
+          turn.reasoningEffort = entry.card.reasoningEffort;
+        }
+      }
+    }
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "agent.updated",
@@ -212,14 +273,76 @@ export class RoomCoordinator {
     this.pendingBids.delete(agentId);
     this.removeFromQueue(agentId);
 
-    if (this.activeFloor?.agentId === agentId) {
-      const turnId = this.activeFloor.turnId;
+    for (const [msgId, group] of Array.from(this.pendingMentionGroups.entries())) {
+      group.candidates.delete(agentId);
+      if (group.candidates.size === 0) {
+        if (group.timer) {
+          clearTimeout(group.timer);
+          group.timer = null;
+        }
+        this.pendingMentionGroups.delete(msgId);
+        continue;
+      }
+      const orderEntry = this.mentionOrders.get(msgId);
+      if (!orderEntry) {
+        this.flushMentionGroup(msgId);
+        continue;
+      }
+      const lowestRank = Math.min(
+        ...Array.from(group.candidates.keys()).map((id) => {
+          const idx = orderEntry.orderedAgentIds.indexOf(id);
+          return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
+        }),
+      );
+      if (!this.hasMissingEarlierOnlineMention(orderEntry, lowestRank, group.candidates)) {
+        this.flushMentionGroup(msgId);
+      }
+    }
+
+    const endedAt = Date.now();
+    const turnsToFinalize: AgentTurnRecord[] = [];
+    for (const [turnId, record] of Array.from(this.activeTurns.entries())) {
+      if (record.agentId !== agentId) continue;
+      record.status = "interrupted";
+      record.endedAt = endedAt;
+      record.durationMs = Math.max(0, endedAt - record.startedAt);
+      record.controlNote = "Agent disconnected";
+      this.activeTurns.delete(turnId);
+      turnsToFinalize.push(record);
+    }
+
+    const releasedFloorTurnId =
+      this.activeFloor?.agentId === agentId ? this.activeFloor.turnId : null;
+    if (releasedFloorTurnId) {
+      this.clearFloorTimer();
       this.activeFloor = null;
+    }
+
+    for (const record of turnsToFinalize) {
+      const durationMs = record.durationMs ?? Math.max(0, endedAt - record.startedAt);
+      await this.store.upsertTurn(record);
+      this.broadcast({
+        v: PROTOCOL_VERSION,
+        type: "agent.turn.end",
+        roomId: this.roomId,
+        turnId: record.turnId,
+        agentId: record.agentId,
+        finalText: record.text,
+        status: "interrupted",
+        mentions: record.mentions,
+        totalRedactedCount: record.redactedCount,
+        endedAt,
+        durationMs,
+        controlNote: record.controlNote,
+      });
+    }
+
+    if (releasedFloorTurnId) {
       this.broadcast({
         v: PROTOCOL_VERSION,
         type: "floor.released",
         roomId: this.roomId,
-        turnId,
+        turnId: releasedFloorTurnId,
         agentId,
         queuedAgentIds: this.queuedRequests.map((q) => q.agentId),
       });
@@ -243,6 +366,9 @@ export class RoomCoordinator {
     const entry = this.agents.get(agentId);
     if (!entry || entry.card.ownerMemberId !== memberId) return;
     entry.card = { ...entry.card, status, statusDetail };
+    if (this.activeFloor?.agentId === agentId) {
+      this.resetFloorTimer(this.activeFloor.turnId, agentId);
+    }
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "agent.status",
@@ -258,10 +384,16 @@ export class RoomCoordinator {
     params: {
       text: string;
       mentions: string[];
+      attachments?: ChatAttachment[];
+      replyTo?: MessageReplyRef;
       redactedCount: number;
       sourceDmAgentHandle?: string;
     },
-  ): Promise<ChatMessage> {
+  ): Promise<ChatMessage | null> {
+    const attachments = params.attachments ?? [];
+    if (!params.text.trim() && attachments.length === 0) {
+      return null;
+    }
     const member = this.members.get(conn.memberId);
     const message: ChatMessage = {
       id: `msg_${crypto.randomUUID()}`,
@@ -271,6 +403,8 @@ export class RoomCoordinator {
       senderName: member?.card.displayName ?? conn.displayName,
       text: params.text,
       mentions: params.mentions,
+      attachments,
+      replyTo: params.replyTo,
       redactedCount: params.redactedCount,
       sourceDmAgentHandle: params.sourceDmAgentHandle,
       createdAt: Date.now(),
@@ -292,6 +426,7 @@ export class RoomCoordinator {
       });
     }
 
+    this.recordMentionOrder(message.id, message.mentions);
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "chat.message",
@@ -390,7 +525,45 @@ export class RoomCoordinator {
       return;
     }
 
-    // Explicit mention / steer gets immediate floor grant
+    // Explicit mention: hold briefly only when an earlier-mentioned online agent hasn't requested yet
+    if (
+      req.triggerKind === "mention" &&
+      req.triggeredByMessageId &&
+      this.mentionOrderWindowMs > 0
+    ) {
+      const msgId = req.triggeredByMessageId;
+      const orderEntry = this.mentionOrders.get(msgId);
+      const rank = orderEntry ? orderEntry.orderedAgentIds.indexOf(req.agentId) : -1;
+      if (orderEntry && rank >= 0) {
+        if (
+          this.pendingMentionGroups.has(msgId) ||
+          this.hasMissingEarlierOnlineMention(orderEntry, rank)
+        ) {
+          let group = this.pendingMentionGroups.get(msgId);
+          if (!group) {
+            group = { messageId: msgId, candidates: new Map(), timer: null };
+            this.pendingMentionGroups.set(msgId, group);
+          }
+          group.candidates.set(req.agentId, candidate);
+          const lowestRank = Math.min(
+            ...Array.from(group.candidates.keys()).map((id) => {
+              const idx = orderEntry.orderedAgentIds.indexOf(id);
+              return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
+            }),
+          );
+          if (!this.hasMissingEarlierOnlineMention(orderEntry, lowestRank, group.candidates)) {
+            this.flushMentionGroup(msgId);
+          } else if (!group.timer) {
+            group.timer = setTimeout(() => {
+              this.flushMentionGroup(msgId);
+            }, this.mentionOrderWindowMs);
+          }
+          return;
+        }
+      }
+    }
+
+    // Explicit mention (first/ordered) / steer gets immediate floor grant
     this.grantFloor(candidate);
   }
 
@@ -399,6 +572,7 @@ export class RoomCoordinator {
     if (this.activeFloor.agentId !== agentId || this.activeFloor.ownerMemberId !== memberId) {
       return;
     }
+    this.clearFloorTimer();
     this.activeFloor = null;
     this.broadcast({
       v: PROTOCOL_VERSION,
@@ -431,6 +605,9 @@ export class RoomCoordinator {
       agentHandle: entry.card.handle,
       ownerMemberId: memberId,
       provider: entry.card.provider,
+      vendor: entry.card.vendor,
+      model: entry.card.model,
+      reasoningEffort: entry.card.reasoningEffort,
       repoName: entry.card.repoName,
       triggeredByMessageId: msg.triggeredByMessageId,
       triggerKind: msg.triggerKind,
@@ -453,6 +630,9 @@ export class RoomCoordinator {
       agentHandle: entry.card.handle,
       ownerMemberId: memberId,
       provider: entry.card.provider,
+      vendor: entry.card.vendor,
+      model: entry.card.model,
+      reasoningEffort: entry.card.reasoningEffort,
       repoName: entry.card.repoName,
       triggeredByMessageId: msg.triggeredByMessageId,
       triggerKind: msg.triggerKind,
@@ -475,6 +655,9 @@ export class RoomCoordinator {
     } else {
       record.steps.push(step);
     }
+    if (this.activeFloor?.turnId === turnId) {
+      this.resetFloorTimer(turnId, agentId);
+    }
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "agent.turn.activity",
@@ -496,6 +679,9 @@ export class RoomCoordinator {
     if (!record || record.ownerMemberId !== memberId || record.agentId !== agentId) return;
     record.text += textDelta;
     record.redactedCount += redactedCount;
+    if (this.activeFloor?.turnId === turnId) {
+      this.resetFloorTimer(turnId, agentId);
+    }
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "agent.turn.delta",
@@ -535,6 +721,10 @@ export class RoomCoordinator {
     await this.store.upsertTurn(record);
     this.activeTurns.delete(msg.turnId);
 
+    if (msg.status === "completed" && msg.mentions.length > 0) {
+      this.recordMentionOrder(msg.turnId, msg.mentions, msg.agentId);
+    }
+
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "agent.turn.end",
@@ -551,6 +741,7 @@ export class RoomCoordinator {
     });
 
     if (this.activeFloor?.turnId === msg.turnId) {
+      this.clearFloorTimer();
       this.activeFloor = null;
       this.broadcast({
         v: PROTOCOL_VERSION,
@@ -618,8 +809,16 @@ export class RoomCoordinator {
     });
   }
 
-  broadcastControlResult(msg: Extract<RelayToDaemonMessage, { type: "agent.control.result" }>): void {
+  handleControlResult(
+    senderMemberId: string,
+    msg: Extract<RelayToDaemonMessage, { type: "agent.control.result" }>,
+  ): boolean {
+    const entry = this.agents.get(msg.targetAgentId);
+    if (!entry || entry.card.ownerMemberId !== senderMemberId) {
+      return false;
+    }
     this.broadcast(msg);
+    return true;
   }
 
   dispose(): void {
@@ -627,6 +826,115 @@ export class RoomCoordinator {
       clearTimeout(this.bidTimer);
       this.bidTimer = null;
     }
+    this.clearPendingMentionGroups();
+    this.clearFloorTimer();
+  }
+
+  private recordMentionOrder(
+    messageId: string,
+    mentions: string[],
+    excludeAgentId?: string,
+  ): void {
+    if (mentions.length < 2) return;
+    const orderedAgentIds: string[] = [];
+    const seen = new Set<string>();
+    for (const handle of mentions) {
+      const lower = handle.toLowerCase();
+      for (const [agentId, entry] of this.agents.entries()) {
+        if (excludeAgentId && agentId === excludeAgentId) continue;
+        if (entry.card.handle.toLowerCase() === lower) {
+          if (!seen.has(agentId)) {
+            seen.add(agentId);
+            orderedAgentIds.push(agentId);
+          }
+          break;
+        }
+      }
+    }
+    if (orderedAgentIds.length > 1) {
+      this.mentionOrders.set(messageId, {
+        orderedAgentIds,
+        grantedAgentIds: new Set(),
+      });
+      while (this.mentionOrders.size > 50) {
+        const oldestKey = this.mentionOrders.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.mentionOrders.delete(oldestKey);
+      }
+    }
+  }
+
+  private hasMissingEarlierOnlineMention(
+    orderEntry: MentionOrderEntry,
+    rank: number,
+    presentCandidates?: Map<string, FloorCandidate>,
+  ): boolean {
+    for (let idx = 0; idx < rank; idx++) {
+      const earlierId = orderEntry.orderedAgentIds[idx];
+      if (!earlierId) continue;
+      if (
+        this.agents.has(earlierId) &&
+        !orderEntry.grantedAgentIds.has(earlierId) &&
+        !presentCandidates?.has(earlierId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private flushMentionGroup(messageId: string): void {
+    const group = this.pendingMentionGroups.get(messageId);
+    if (!group) return;
+    this.pendingMentionGroups.delete(messageId);
+    if (group.timer) {
+      clearTimeout(group.timer);
+      group.timer = null;
+    }
+    if (this.circuitState === "open") return;
+
+    const orderEntry = this.mentionOrders.get(messageId);
+    const rankOf = (agentId: string): number => {
+      if (!orderEntry) return Number.MAX_SAFE_INTEGER;
+      const idx = orderEntry.orderedAgentIds.indexOf(agentId);
+      return idx >= 0 ? idx : Number.MAX_SAFE_INTEGER;
+    };
+
+    const sorted = Array.from(group.candidates.values())
+      .filter((c) => this.agents.has(c.agentId))
+      .sort((a, b) => {
+        const ra = rankOf(a.agentId);
+        const rb = rankOf(b.agentId);
+        if (ra !== rb) return ra - rb;
+        return a.requestedAt - b.requestedAt;
+      });
+    if (sorted.length === 0) return;
+
+    if (!this.activeFloor) {
+      const winner = sorted[0]!;
+      if (winner.isAgentTriggered && this.consecutiveAgentTurns >= this.config.maxAgentOnlyTurns) {
+        this.openCircuit("Reached max consecutive agent-only turns");
+        return;
+      }
+      this.grantFloor(winner);
+      for (const rest of sorted.slice(1)) {
+        this.enqueueCandidate(rest);
+      }
+    } else {
+      for (const cand of sorted) {
+        this.enqueueCandidate(cand);
+      }
+    }
+  }
+
+  private clearPendingMentionGroups(): void {
+    for (const group of this.pendingMentionGroups.values()) {
+      if (group.timer) {
+        clearTimeout(group.timer);
+        group.timer = null;
+      }
+    }
+    this.pendingMentionGroups.clear();
   }
 
   private flushAutonomousBids(): void {
@@ -655,7 +963,27 @@ export class RoomCoordinator {
     if (this.queuedRequests.some((q) => q.agentId === candidate.agentId)) {
       return;
     }
-    this.queuedRequests.push(candidate);
+    let insertIdx = this.queuedRequests.length;
+    if (candidate.triggerKind === "mention" && candidate.triggeredByMessageId) {
+      const orderEntry = this.mentionOrders.get(candidate.triggeredByMessageId);
+      const rank = orderEntry ? orderEntry.orderedAgentIds.indexOf(candidate.agentId) : -1;
+      if (orderEntry && rank >= 0) {
+        const idx = this.queuedRequests.findIndex((q) => {
+          if (
+            q.triggerKind !== "mention" ||
+            q.triggeredByMessageId !== candidate.triggeredByMessageId
+          ) {
+            return false;
+          }
+          const qRank = orderEntry.orderedAgentIds.indexOf(q.agentId);
+          return qRank > rank;
+        });
+        if (idx >= 0) {
+          insertIdx = idx;
+        }
+      }
+    }
+    this.queuedRequests.splice(insertIdx, 0, candidate);
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "floor.queued",
@@ -691,6 +1019,10 @@ export class RoomCoordinator {
     const entry = this.agents.get(candidate.agentId);
     if (!entry) return;
 
+    if (candidate.triggeredByMessageId) {
+      this.mentionOrders.get(candidate.triggeredByMessageId)?.grantedAgentIds.add(candidate.agentId);
+    }
+
     const turnId = `turn_${crypto.randomUUID()}`;
     this.consecutiveAgentTurns += 1;
     this.activeFloor = {
@@ -700,6 +1032,7 @@ export class RoomCoordinator {
       ownerMemberId: candidate.ownerMemberId,
       grantedAt: Date.now(),
     };
+    this.resetFloorTimer(turnId, candidate.agentId);
 
     this.broadcast({
       v: PROTOCOL_VERSION,
@@ -713,10 +1046,84 @@ export class RoomCoordinator {
     });
   }
 
+  private clearFloorTimer(): void {
+    if (this.floorTimer) {
+      clearTimeout(this.floorTimer);
+      this.floorTimer = null;
+    }
+  }
+
+  private resetFloorTimer(turnId: string, agentId: string): void {
+    this.clearFloorTimer();
+    if (this.floorTimeoutMs <= 0) return;
+    this.floorTimer = setTimeout(() => {
+      this.floorTimer = null;
+      void this.handleFloorTimeout(turnId, agentId);
+    }, this.floorTimeoutMs);
+  }
+
+  private async handleFloorTimeout(turnId: string, agentId: string): Promise<void> {
+    if (
+      !this.activeFloor ||
+      this.activeFloor.turnId !== turnId ||
+      this.activeFloor.agentId !== agentId
+    ) {
+      return;
+    }
+
+    this.activeFloor = null;
+    const record = this.activeTurns.get(turnId);
+    if (record) {
+      const endedAt = Date.now();
+      const durationMs = Math.max(0, endedAt - record.startedAt);
+      record.status = "error";
+      record.endedAt = endedAt;
+      record.durationMs = durationMs;
+      record.controlNote = "Floor lease timed out";
+      this.activeTurns.delete(turnId);
+      await this.store.upsertTurn(record);
+      this.broadcast({
+        v: PROTOCOL_VERSION,
+        type: "agent.turn.end",
+        roomId: this.roomId,
+        turnId,
+        agentId,
+        finalText: record.text,
+        status: "error",
+        mentions: record.mentions,
+        totalRedactedCount: record.redactedCount,
+        endedAt,
+        durationMs,
+        controlNote: record.controlNote,
+      });
+    }
+
+    this.broadcast({
+      v: PROTOCOL_VERSION,
+      type: "floor.released",
+      roomId: this.roomId,
+      turnId,
+      agentId,
+      queuedAgentIds: this.queuedRequests.map((q) => q.agentId),
+    });
+
+    if (
+      this.consecutiveAgentTurns >= this.config.maxAgentOnlyTurns &&
+      this.circuitState === "closed"
+    ) {
+      this.openCircuit(
+        `Paused after ${this.consecutiveAgentTurns}/${this.config.maxAgentOnlyTurns} consecutive agent turns`,
+      );
+    } else {
+      this.tryGrantNextQueued();
+    }
+  }
+
   private openCircuit(reason: string): void {
     this.circuitState = "open";
     this.queuedRequests.length = 0;
     this.pendingBids.clear();
+    this.clearPendingMentionGroups();
     this.broadcast({
       v: PROTOCOL_VERSION,
       type: "room.circuit.changed",

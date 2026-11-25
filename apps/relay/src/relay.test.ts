@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import {
   PROTOCOL_VERSION,
+  type ChatAttachment,
   type DaemonToRelayMessage,
   type RelayToDaemonMessage,
   type RoomConfig,
@@ -275,6 +276,526 @@ describe("RelayServer", () => {
       (m) => m.circuitState === "closed" && m.consecutiveAgentTurns === 0,
     );
     expect(circuitClosed.circuitState).toBe("closed");
+
+    alice.client.close();
+    bob.client.close();
+  });
+
+  it("enforces RELAY_ACCESS_TOKEN, blocks spoofed control results & duplicate handles, and finalizes turns on disconnect or floor timeout", async () => {
+    server = await startRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      accessToken: "relay-secret-token",
+      floorTimeoutMs: 140,
+    });
+
+    // 1. Access token check on POST /api/rooms
+    const unauthRes = await fetch(`${server.httpUrl}/api/rooms`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "No Token Room" }),
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const wrongRes = await fetch(`${server.httpUrl}/api/rooms`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer wrong-token",
+      },
+      body: JSON.stringify({ name: "Wrong Token Room" }),
+    });
+    expect(wrongRes.status).toBe(401);
+
+    const createRes = await fetch(`${server.httpUrl}/api/rooms`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer relay-secret-token",
+      },
+      body: JSON.stringify({
+        name: "Hardened Relay Room",
+        speakingMode: "mention_only",
+        maxAgentOnlyTurns: 5,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { room } = (await createRes.json()) as { room: RoomConfig };
+
+    const alice = await connectAuthed(server.wsUrl, "Alice");
+    const bob = await connectAuthed(server.wsUrl, "Bob");
+
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "room.join",
+      roomId: room.roomId,
+      inviteCode: room.inviteCode,
+      displayName: "Alice",
+    });
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "room.join",
+      roomId: room.roomId,
+      inviteCode: room.inviteCode,
+      displayName: "Bob",
+    });
+    await alice.client.waitFor("room.snapshot");
+    await bob.client.waitFor("room.snapshot");
+
+    // 2. Duplicate handle rejection (case-insensitive)
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.register",
+      roomId: room.roomId,
+      agent: {
+        agentId: "ag_alice_1",
+        ownerMemberId: alice.identity.memberId,
+        handle: "Backend-Bot",
+        provider: "mock",
+        repoName: "api",
+        repoSummary: "",
+        status: "idle",
+        interruptPolicy: "owner_only",
+        interruptAllowlist: [],
+        safetyMode: "read_only",
+      },
+    });
+    await bob.client.waitFor("agent.registered", (m) => m.agent.agentId === "ag_alice_1");
+
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.register",
+      roomId: room.roomId,
+      agent: {
+        agentId: "ag_bob_dup",
+        ownerMemberId: bob.identity.memberId,
+        handle: "backend-bot",
+        provider: "mock",
+        repoName: "api-2",
+        repoSummary: "",
+        status: "idle",
+        interruptPolicy: "owner_only",
+        interruptAllowlist: [],
+        safetyMode: "read_only",
+      },
+    });
+    const dupErr = await bob.client.waitFor("error", (e) => e.code === "DUPLICATE_HANDLE");
+    expect(dupErr.code).toBe("DUPLICATE_HANDLE");
+
+    // Register Bob's unique agent
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.register",
+      roomId: room.roomId,
+      agent: {
+        agentId: "ag_bob_2",
+        ownerMemberId: bob.identity.memberId,
+        handle: "Frontend-Bot",
+        provider: "mock",
+        repoName: "web",
+        repoSummary: "",
+        status: "idle",
+        interruptPolicy: "owner_only",
+        interruptAllowlist: [],
+        safetyMode: "read_only",
+      },
+    });
+    await alice.client.waitFor("agent.registered", (m) => m.agent.agentId === "ag_bob_2");
+
+    // 3. Spoofed agent.control.result rejected by Relay
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.control.result",
+      roomId: room.roomId,
+      controlId: "ctl_spoof_1",
+      targetAgentId: "ag_alice_1",
+      targetAgentHandle: "Backend-Bot",
+      actorMemberId: bob.identity.memberId,
+      actorDisplayName: "Bob",
+      kind: "interrupt",
+      accepted: true,
+    });
+    const spoofErr = await bob.client.waitFor("error", (e) => e.code === "FORBIDDEN");
+    expect(spoofErr.code).toBe("FORBIDDEN");
+
+    // 4. Floor lease timeout releases stalled turn as error and grants floor to queued agent
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "floor.request",
+      roomId: room.roomId,
+      agentId: "ag_alice_1",
+      triggerKind: "mention",
+      confidence: 1,
+      reason: "test",
+      isAgentTriggered: false,
+    });
+    const aliceGrant = await alice.client.waitFor(
+      "floor.granted",
+      (m) => m.floor.agentId === "ag_alice_1",
+    );
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.turn.start",
+      roomId: room.roomId,
+      turnId: aliceGrant.turnId,
+      agentId: "ag_alice_1",
+      triggerKind: "mention",
+    });
+    await bob.client.waitFor("agent.turn.start", (m) => m.turnId === aliceGrant.turnId);
+
+    // Queue Bob while Alice stalls
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "floor.request",
+      roomId: room.roomId,
+      agentId: "ag_bob_2",
+      triggerKind: "mention",
+      confidence: 1,
+      reason: "queued",
+      isAgentTriggered: false,
+    });
+
+    const timeoutEnd = await bob.client.waitFor(
+      "agent.turn.end",
+      (m) => m.turnId === aliceGrant.turnId,
+    );
+    expect(timeoutEnd.status).toBe("error");
+    expect(timeoutEnd.controlNote).toContain("timed out");
+
+    const bobGrant = await bob.client.waitFor(
+      "floor.granted",
+      (m) => m.floor.agentId === "ag_bob_2",
+    );
+    expect(bobGrant.floor.agentId).toBe("ag_bob_2");
+
+    // 5. Disconnect during active turn finalizes turn as interrupted
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.turn.start",
+      roomId: room.roomId,
+      turnId: bobGrant.turnId,
+      agentId: "ag_bob_2",
+      triggerKind: "mention",
+    });
+    await alice.client.waitFor("agent.turn.start", (m) => m.turnId === bobGrant.turnId);
+
+    bob.client.close();
+    const disconnectEnd = await alice.client.waitFor(
+      "agent.turn.end",
+      (m) => m.turnId === bobGrant.turnId,
+    );
+    expect(disconnectEnd.status).toBe("interrupted");
+    expect(disconnectEnd.controlNote).toBe("Agent disconnected");
+
+    alice.client.close();
+  });
+
+  it("enforces @mention appearance order on floor grants even when the second-mentioned agent requests first, with timeout fallback", async () => {
+    server = await startRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      mentionOrderWindowMs: 120,
+    });
+
+    const createRes = await fetch(`${server.httpUrl}/api/rooms`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "Ordered Mention Room",
+        speakingMode: "mention_only",
+        maxAgentOnlyTurns: 5,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { room } = (await createRes.json()) as { room: RoomConfig };
+
+    // Alice joins & registers FIRST
+    const alice = await connectAuthed(server.wsUrl, "Alice");
+    const bob = await connectAuthed(server.wsUrl, "Bob");
+
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "room.join",
+      roomId: room.roomId,
+      inviteCode: room.inviteCode,
+      displayName: "Alice",
+    });
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "room.join",
+      roomId: room.roomId,
+      inviteCode: room.inviteCode,
+      displayName: "Bob",
+    });
+    await alice.client.waitFor("room.snapshot");
+    await bob.client.waitFor("room.snapshot");
+
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.register",
+      roomId: room.roomId,
+      agent: {
+        agentId: "ag_alice_be",
+        ownerMemberId: alice.identity.memberId,
+        handle: "Alice-BE",
+        provider: "mock",
+        repoName: "api",
+        repoSummary: "",
+        status: "idle",
+        interruptPolicy: "owner_only",
+        interruptAllowlist: [],
+        safetyMode: "read_only",
+      },
+    });
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.register",
+      roomId: room.roomId,
+      agent: {
+        agentId: "ag_bob_fe",
+        ownerMemberId: bob.identity.memberId,
+        handle: "Bob-FE",
+        provider: "mock",
+        repoName: "web",
+        repoSummary: "",
+        status: "idle",
+        interruptPolicy: "owner_only",
+        interruptAllowlist: [],
+        safetyMode: "read_only",
+      },
+    });
+    await alice.client.waitFor("agent.registered", (m) => m.agent.agentId === "ag_bob_fe");
+
+    // 1. Human mentions @Bob-FE first, then @Alice-BE
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "chat.send",
+      roomId: room.roomId,
+      text: "@Bob-FE diagnose UI first, then @Alice-BE confirm API",
+      mentions: ["Bob-FE", "Alice-BE"],
+      redactedCount: 0,
+    });
+    const chatEvt1 = await bob.client.waitFor(
+      "chat.message",
+      (m) => m.message.text.includes("diagnose UI first"),
+    );
+
+    // Intentionally send rank-1 (Alice-BE) request FIRST, then rank-0 (Bob-FE) 25ms later
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "floor.request",
+      roomId: room.roomId,
+      agentId: "ag_alice_be",
+      triggerKind: "mention",
+      triggeredByMessageId: chatEvt1.message.id,
+      confidence: 1,
+      reason: "mentioned second",
+      isAgentTriggered: false,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "floor.request",
+      roomId: room.roomId,
+      agentId: "ag_bob_fe",
+      triggerKind: "mention",
+      triggeredByMessageId: chatEvt1.message.id,
+      confidence: 1,
+      reason: "mentioned first",
+      isAgentTriggered: false,
+    });
+
+    const firstGrant = await alice.client.waitFor(
+      "floor.granted",
+      (m) => m.triggeredByMessageId === chatEvt1.message.id,
+    );
+    expect(firstGrant.floor.agentId).toBe("ag_bob_fe");
+
+    // Bob completes turn -> queued Alice-BE receives floor next
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.turn.start",
+      roomId: room.roomId,
+      turnId: firstGrant.turnId,
+      agentId: "ag_bob_fe",
+      triggeredByMessageId: chatEvt1.message.id,
+      triggerKind: "mention",
+    });
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.turn.end",
+      roomId: room.roomId,
+      turnId: firstGrant.turnId,
+      agentId: "ag_bob_fe",
+      finalText: "UI check complete.",
+      status: "completed",
+      mentions: [],
+      totalRedactedCount: 0,
+      durationMs: 40,
+    });
+
+    const secondGrant = await alice.client.waitFor(
+      "floor.granted",
+      (m) =>
+        m.triggeredByMessageId === chatEvt1.message.id && m.floor.agentId === "ag_alice_be",
+    );
+    expect(secondGrant.floor.agentId).toBe("ag_alice_be");
+
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.turn.start",
+      roomId: room.roomId,
+      turnId: secondGrant.turnId,
+      agentId: "ag_alice_be",
+      triggeredByMessageId: chatEvt1.message.id,
+      triggerKind: "mention",
+    });
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "agent.turn.end",
+      roomId: room.roomId,
+      turnId: secondGrant.turnId,
+      agentId: "ag_alice_be",
+      finalText: "API confirmed.",
+      status: "completed",
+      mentions: [],
+      totalRedactedCount: 0,
+      durationMs: 30,
+    });
+
+    // 2. Fallback: if rank-0 agent never requests within mentionOrderWindowMs, rank-1 still gets floor
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "chat.send",
+      roomId: room.roomId,
+      text: "@Bob-FE and @Alice-BE backup check",
+      mentions: ["Bob-FE", "Alice-BE"],
+      redactedCount: 0,
+    });
+    const chatEvt2 = await alice.client.waitFor(
+      "chat.message",
+      (m) => m.message.text.includes("backup check"),
+    );
+
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "floor.request",
+      roomId: room.roomId,
+      agentId: "ag_alice_be",
+      triggerKind: "mention",
+      triggeredByMessageId: chatEvt2.message.id,
+      confidence: 1,
+      reason: "mentioned second, first is busy",
+      isAgentTriggered: false,
+    });
+
+    const fallbackGrant = await alice.client.waitFor(
+      "floor.granted",
+      (m) => m.triggeredByMessageId === chatEvt2.message.id,
+    );
+    expect(fallbackGrant.floor.agentId).toBe("ag_alice_be");
+
+    alice.client.close();
+    bob.client.close();
+  });
+
+  it("uploads and downloads room attachments with invite-code auth and persists attachments + replyTo on chat messages", async () => {
+    server = await startRelayServer({ host: "127.0.0.1", port: 0, dbPath: ":memory:" });
+
+    const createRes = await fetch(`${server.httpUrl}/api/rooms`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Attachment Room", speakingMode: "mention_only" }),
+    });
+    expect(createRes.status).toBe(201);
+    const { room } = (await createRes.json()) as { room: RoomConfig };
+
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+
+    const unauthUp = await fetch(`${server.httpUrl}/api/rooms/${room.roomId}/attachments`, {
+      method: "POST",
+      headers: { "content-type": "image/png", "x-file-name": "bug.png", "x-attachment-kind": "image" },
+      body: pngBytes,
+    });
+    expect(unauthUp.status).toBe(401);
+
+    const upRes = await fetch(`${server.httpUrl}/api/rooms/${room.roomId}/attachments`, {
+      method: "POST",
+      headers: {
+        "content-type": "image/png",
+        "x-room-invite-code": room.inviteCode,
+        "x-file-name": encodeURIComponent("checkout bug.png"),
+        "x-attachment-kind": "image",
+      },
+      body: pngBytes,
+    });
+    expect(upRes.status).toBe(201);
+    const { attachment } = (await upRes.json()) as { attachment: ChatAttachment };
+    expect(attachment.name).toBe("checkout bug.png");
+    expect(attachment.kind).toBe("image");
+    expect(attachment.sizeBytes).toBe(pngBytes.length);
+
+    const dlUnauth = await fetch(
+      `${server.httpUrl}/api/rooms/${room.roomId}/attachments/${attachment.id}`,
+    );
+    expect(dlUnauth.status).toBe(401);
+
+    const dlRes = await fetch(
+      `${server.httpUrl}/api/rooms/${room.roomId}/attachments/${attachment.id}`,
+      { headers: { "x-room-invite-code": room.inviteCode } },
+    );
+    expect(dlRes.status).toBe(200);
+    expect(Buffer.from(await dlRes.arrayBuffer())).toEqual(pngBytes);
+
+    const alice = await connectAuthed(server.wsUrl, "Alice");
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "room.join",
+      roomId: room.roomId,
+      inviteCode: room.inviteCode,
+      displayName: "Alice",
+    });
+    await alice.client.waitFor("room.snapshot");
+
+    // Attachment-only message (empty text) + replyTo
+    alice.client.send({
+      v: PROTOCOL_VERSION,
+      type: "chat.send",
+      roomId: room.roomId,
+      text: "",
+      mentions: [],
+      attachments: [attachment],
+      replyTo: {
+        targetKind: "message",
+        targetId: "msg_prev",
+        authorName: "Bob",
+        excerpt: "Can you share a screenshot?",
+      },
+      redactedCount: 0,
+    });
+
+    const msgEvt = await alice.client.waitFor("chat.message");
+    expect(msgEvt.message.attachments).toHaveLength(1);
+    expect(msgEvt.message.attachments[0]?.id).toBe(attachment.id);
+    expect(msgEvt.message.replyTo?.authorName).toBe("Bob");
+
+    // Reconnecting member receives persisted attachment + replyTo in room.snapshot
+    const bob = await connectAuthed(server.wsUrl, "Bob");
+    bob.client.send({
+      v: PROTOCOL_VERSION,
+      type: "room.join",
+      roomId: room.roomId,
+      inviteCode: room.inviteCode,
+      displayName: "Bob",
+    });
+    const bobSnap = await bob.client.waitFor("room.snapshot");
+    expect(bobSnap.snapshot.messages[0]?.attachments[0]?.id).toBe(attachment.id);
+    expect(bobSnap.snapshot.messages[0]?.replyTo?.targetId).toBe("msg_prev");
 
     alice.client.close();
     bob.client.close();

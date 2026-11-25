@@ -9,14 +9,15 @@ function parseArgs(argv: string[]) {
   const args: {
     port: number;
     relay: string;
-    name: string;
+    relayToken?: string;
+    name?: string;
     noOpen: boolean;
     dbPath?: string;
     identityPath?: string;
   } = {
     port: Number(process.env.CYBER_CHAT_PORT ?? "4173"),
     relay: process.env.CYBER_CHAT_RELAY ?? "http://127.0.0.1:8787",
-    name: process.env.USER ?? "Developer",
+    relayToken: process.env.CYBER_CHAT_RELAY_TOKEN?.trim() || undefined,
     noOpen: false,
   };
 
@@ -28,6 +29,9 @@ function parseArgs(argv: string[]) {
       i++;
     } else if (flag === "--relay" && next) {
       args.relay = next;
+      i++;
+    } else if (flag === "--relay-token" && next) {
+      args.relayToken = next;
       i++;
     } else if (flag === "--name" && next) {
       args.name = next;
@@ -68,6 +72,7 @@ const webDistDir = candidateWebDist.find((dir) => fs.existsSync(dir));
 const daemon = await startLocalDaemon({
   port: cliArgs.port,
   defaultRelayUrl: cliArgs.relay,
+  defaultRelayAccessToken: cliArgs.relayToken,
   displayName: cliArgs.name,
   dbPath: cliArgs.dbPath,
   identityPath: cliArgs.identityPath,

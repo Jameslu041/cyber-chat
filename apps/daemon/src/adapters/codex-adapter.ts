@@ -26,6 +26,14 @@ interface ActiveTurnState {
   resolve: (result: AdapterTurnResult) => void;
 }
 
+function normalizeCodexVendor(modelProvider?: string): string {
+  const lower = (modelProvider ?? "").toLowerCase();
+  if (!lower || lower === "openai") return "OpenAI";
+  if (lower === "anthropic") return "Anthropic";
+  if (lower === "google") return "Google";
+  return modelProvider ?? "OpenAI";
+}
+
 export class CodexAgentAdapter implements AgentAdapter {
   readonly provider = "codex" as const;
 
@@ -39,13 +47,38 @@ export class CodexAgentAdapter implements AgentAdapter {
 
   async startSession(config: AdapterSessionConfig): Promise<void> {
     this.config = config;
-    this.proc = spawn("codex", ["app-server"], {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, PWD: config.workspacePath };
+    delete childEnv.INIT_CWD;
+
+    const spawnedProc = spawn("codex", ["app-server"], {
       cwd: config.workspacePath,
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: childEnv,
     });
+    this.proc = spawnedProc;
 
-    const rl = readline.createInterface({ input: this.proc.stdout, crlfDelay: Infinity });
+    const handleProcTermination = (errMsg: string, isError: boolean) => {
+      for (const [, p] of this.pendingRpc) {
+        p.reject(new Error(errMsg));
+      }
+      this.pendingRpc.clear();
+      if (this.proc === spawnedProc) {
+        this.proc = null;
+        this.threadId = null;
+        this.stepStartTimes.clear();
+      }
+      if (this.activeTurn) {
+        const turn = this.activeTurn;
+        this.activeTurn = null;
+        turn.resolve({
+          finalText: turn.text,
+          status: !isError && turn.interrupted ? "interrupted" : "error",
+          errorMessage: errMsg,
+        });
+      }
+    };
+
+    const rl = readline.createInterface({ input: spawnedProc.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -57,20 +90,12 @@ export class CodexAgentAdapter implements AgentAdapter {
       }
     });
 
-    this.proc.on("exit", (code) => {
-      for (const [, p] of this.pendingRpc) {
-        p.reject(new Error(`codex app-server exited (code ${code ?? "null"})`));
-      }
-      this.pendingRpc.clear();
-      if (this.activeTurn) {
-        const turn = this.activeTurn;
-        this.activeTurn = null;
-        turn.resolve({
-          finalText: turn.text,
-          status: turn.interrupted ? "interrupted" : "error",
-          errorMessage: `codex app-server exited unexpectedly (code ${code ?? "null"})`,
-        });
-      }
+    spawnedProc.on("error", (err) => {
+      handleProcTermination(`codex app-server error: ${err.message}`, true);
+    });
+
+    spawnedProc.on("exit", (code) => {
+      handleProcTermination(`codex app-server exited unexpectedly (code ${code ?? "null"})`, false);
     });
 
     await this.rpcRequest("initialize", {
@@ -83,9 +108,9 @@ export class CodexAgentAdapter implements AgentAdapter {
     });
     this.rpcNotify("initialized", {});
 
-    const mcpConfig: Record<string, unknown> = {};
+    const threadConfig: Record<string, unknown> = {};
     if (config.ownerMcp) {
-      mcpConfig.mcp_servers = {
+      threadConfig.mcp_servers = {
         cyber_chat_owner_dm: {
           command: config.ownerMcp.command,
           args: config.ownerMcp.args,
@@ -93,25 +118,45 @@ export class CodexAgentAdapter implements AgentAdapter {
         },
       };
     }
+    if (config.reasoningEffort) {
+      threadConfig.model_reasoning_effort = config.reasoningEffort;
+    }
 
     const threadRes = (await this.rpcRequest("thread/start", {
       cwd: config.workspacePath,
+      ...(config.model ? { model: config.model } : {}),
       approvalPolicy: "on-request",
       sandbox: config.safetyMode === "read_only" ? "read-only" : "workspace-write",
       developerInstructions: config.systemPrompt,
-      config: Object.keys(mcpConfig).length > 0 ? mcpConfig : null,
+      config: Object.keys(threadConfig).length > 0 ? threadConfig : null,
       ephemeral: false,
-    })) as { thread?: { id?: string } };
+    })) as {
+      thread?: { id?: string };
+      model?: string;
+      modelProvider?: string;
+      reasoningEffort?: string;
+    };
 
     if (!threadRes?.thread?.id) {
       throw new Error("codex app-server thread/start did not return thread.id");
     }
     this.threadId = threadRes.thread.id;
+    config.onMetadata?.({
+      vendor: normalizeCodexVendor(threadRes.modelProvider),
+      model: threadRes.model ?? config.model,
+      reasoningEffort: threadRes.reasoningEffort ?? config.reasoningEffort,
+    });
   }
 
   async sendTurn(input: AdapterTurnInput, callbacks: AdapterCallbacks): Promise<AdapterTurnResult> {
-    if (!this.proc || !this.threadId || !this.config) {
+    if (!this.config) {
       throw new Error("Codex session not started");
+    }
+    if (!this.proc || !this.threadId) {
+      await this.startSession(this.config);
+    }
+    if (!this.proc || !this.threadId) {
+      throw new Error("Codex session failed to restart");
     }
 
     return new Promise<AdapterTurnResult>((resolve) => {
@@ -139,9 +184,16 @@ export class CodexAgentAdapter implements AgentAdapter {
               excludeSlashTmp: false,
             };
 
+      const codexInput: Array<Record<string, unknown>> = [
+        { type: "text", text: input.prompt, text_elements: [] },
+      ];
+      for (const img of input.images ?? []) {
+        codexInput.push({ type: "localImage", path: img.localPath });
+      }
+
       this.rpcRequest("turn/start", {
         threadId: this.threadId,
-        input: [{ type: "text", text: input.prompt, text_elements: [] }],
+        input: codexInput,
         cwd: this.config!.workspacePath,
         approvalPolicy: "on-request",
         sandboxPolicy,
@@ -176,6 +228,28 @@ export class CodexAgentAdapter implements AgentAdapter {
     }
   }
 
+  async tryNativeSteer(turnId: string, instruction: string): Promise<boolean> {
+    if (
+      !this.activeTurn ||
+      this.activeTurn.localTurnId !== turnId ||
+      !this.threadId ||
+      !this.activeTurn.codexTurnId
+    ) {
+      return false;
+    }
+    this.activeTurn.steered = true;
+    try {
+      await this.rpcRequest("turn/steer", {
+        threadId: this.threadId,
+        expectedTurnId: this.activeTurn.codexTurnId,
+        input: [{ type: "text", text: instruction, text_elements: [] }],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async steer(
     turnId: string,
     instruction: string,
@@ -183,24 +257,9 @@ export class CodexAgentAdapter implements AgentAdapter {
     callbacks: AdapterCallbacks,
   ): Promise<AdapterTurnResult> {
     // Prefer native Codex mid-turn steering when a Codex turn is actively running
-    if (
-      this.activeTurn &&
-      this.activeTurn.localTurnId === turnId &&
-      this.threadId &&
-      this.activeTurn.codexTurnId
-    ) {
-      this.activeTurn.steered = true;
-      try {
-        await this.rpcRequest("turn/steer", {
-          threadId: this.threadId,
-          expectedTurnId: this.activeTurn.codexTurnId,
-          input: [{ type: "text", text: instruction, text_elements: [] }],
-        });
-        // Native steer continues inside the already-running turn promise
-        return { finalText: "", status: "steered" };
-      } catch {
-        // Fallback to interrupt + fresh turn
-      }
+    if (await this.tryNativeSteer(turnId, instruction)) {
+      // Native steer continues inside the already-running turn promise
+      return { finalText: "", status: "steered" };
     }
     await this.interrupt(turnId);
     return this.sendTurn(input, callbacks);

@@ -1,8 +1,85 @@
-import React, { useState } from "react";
-import { Lock, Send, Share2, AlertCircle, Sparkles } from "lucide-react";
-import type { LocalMountedAgent } from "@cyber-chat/protocol";
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Lock,
+  Send,
+  Share2,
+  AlertCircle,
+  Sparkles,
+  Square,
+  Loader2,
+  ChevronDown,
+  ChevronRight,
+  Wrench,
+  CheckCircle2,
+  XCircle,
+  Paperclip,
+  Upload,
+} from "lucide-react";
+import type { ChatAttachment, LocalMountedAgent, TurnActivityStep } from "@cyber-chat/protocol";
 import { useCyberChatStore } from "../store";
 import { MarkdownView } from "./MarkdownView";
+import { GroupDraftModal } from "./GroupDraftModal";
+import { ApprovalDock } from "./ApprovalModal";
+import { AttachmentList, PendingAttachmentStrip } from "./AttachmentList";
+import { shouldAutoCollapsePaste, uploadAttachment } from "../lib/attachments";
+
+interface LocalToolStepsDrawerProps {
+  steps: TurnActivityStep[];
+  defaultExpanded?: boolean;
+}
+
+const LocalToolStepsDrawer: React.FC<LocalToolStepsDrawerProps> = ({
+  steps,
+  defaultExpanded = false,
+}) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  if (steps.length === 0) return null;
+
+  return (
+    <div className="border-t border-zinc-800/70 mt-2 pt-1.5">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full flex items-center justify-between py-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+      >
+        <span className="inline-flex items-center gap-1.5">
+          {expanded ? (
+            <ChevronDown className="w-3.5 h-3.5" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5" />
+          )}
+          <Wrench className="w-3 h-3 text-zinc-500" />
+          Inspect {steps.length} local tool {steps.length === 1 ? "step" : "steps"}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="mt-1.5 rounded-lg border border-zinc-800/60 bg-zinc-950/60 px-3 py-2 space-y-1.5">
+          {steps.map((step) => (
+            <div
+              key={step.stepId}
+              className="flex items-start justify-between gap-3 text-[11px] font-mono"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                {step.status === "running" ? (
+                  <Loader2 className="w-3.5 h-3.5 text-indigo-400 animate-spin mt-0.5 shrink-0" />
+                ) : step.status === "denied" || step.status === "error" ? (
+                  <XCircle className="w-3.5 h-3.5 text-rose-400 mt-0.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 mt-0.5 shrink-0" />
+                )}
+                <span className="text-zinc-300 break-all">{step.summary}</span>
+              </div>
+              {step.durationMs !== undefined && (
+                <span className="text-zinc-500 shrink-0">{step.durationMs}ms</span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface PrivateDmPanelProps {
   agent: LocalMountedAgent;
@@ -13,27 +90,77 @@ export const PrivateDmPanel: React.FC<PrivateDmPanelProps> = ({ agent }) => {
     dmMessagesByAgent,
     dmStreamingByAgent,
     pendingEscalations,
-    room,
     send,
-    setActiveChannel,
+    pushToast,
   } = useCyberChatStore();
 
   const [input, setInput] = useState("");
-  const [customReplies, setCustomReplies] = useState<Record<string, string>>({});
+  const [draftSourceText, setDraftSourceText] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
   const messages = dmMessagesByAgent[agent.agentId] ?? [];
   const streaming = dmStreamingByAgent[agent.agentId];
   const agentEscalations = pendingEscalations.filter((e) => e.agentId === agent.agentId);
+  const activeEscalation = agentEscalations[0];
+  const activeEscalationIds = new Set(agentEscalations.map((e) => e.escalationId));
+  const visibleMessages = messages.filter(
+    (m) => !(m.role === "escalation" && m.escalationId && activeEscalationIds.has(m.escalationId)),
+  );
+  const latestStreamingStep = streaming?.steps[streaming.steps.length - 1];
 
-  const handleSend = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim()) return;
-    send({
-      type: "local.dm.send",
-      agentId: agent.agentId,
-      text: input.trim(),
-    });
-    setInput("");
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [visibleMessages.length, streaming?.text, streaming?.steps.length, agentEscalations.length]);
+
+  useEffect(() => {
+    if (activeEscalation?.escalationId) {
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+    }
+  }, [activeEscalation?.escalationId]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(136, Math.max(40, el.scrollHeight))}px`;
+  }, [input]);
+
+  const handleFilesSelected = async (fileList: FileList | File[]) => {
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+    const availableSlots = Math.max(0, 6 - pendingAttachments.length - uploadingCount);
+    if (availableSlots === 0) {
+      pushToast("warning", "Up to 6 attachments per DM message.");
+      return;
+    }
+    const batch = incoming.slice(0, availableSlots);
+    setUploadingCount((c) => c + batch.length);
+    try {
+      const results = await Promise.allSettled(
+        batch.map((f) => uploadAttachment(f, f.name || "attachment", "dm")),
+      );
+      const uploaded: ChatAttachment[] = [];
+      for (const res of results) {
+        if (res.status === "fulfilled") {
+          uploaded.push(res.value);
+        } else {
+          pushToast(
+            "error",
+            res.reason instanceof Error ? res.reason.message : "Failed to attach DM file",
+          );
+        }
+      }
+      if (uploaded.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...uploaded].slice(0, 6));
+      }
+    } finally {
+      setUploadingCount((c) => Math.max(0, c - batch.length));
+    }
   };
 
   const handleEscalationReply = (escalationId: string, replyText: string) => {
@@ -44,20 +171,107 @@ export const PrivateDmPanel: React.FC<PrivateDmPanelProps> = ({ agent }) => {
       agentId: agent.agentId,
       replyText: replyText.trim(),
     });
-    setCustomReplies((prev) => ({ ...prev, [escalationId]: "" }));
   };
 
-  const handlePublishToRoom = (text: string) => {
+  const submitDm = () => {
+    if (uploadingCount > 0) return;
+    if (activeEscalation) {
+      if (!input.trim()) return;
+      handleEscalationReply(activeEscalation.escalationId, input);
+      setInput("");
+      return;
+    }
+    if ((!input.trim() && pendingAttachments.length === 0) || streaming) return;
     send({
-      type: "local.dm.publish_to_room",
+      type: "local.dm.send",
       agentId: agent.agentId,
-      text,
+      text: input.trim(),
+      ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
     });
-    setActiveChannel({ kind: "room" });
+    setInput("");
+    setPendingAttachments([]);
+  };
+
+  const handleSend = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitDm();
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (activeEscalation) return;
+    const items = Array.from(e.clipboardData.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          const ext = file.type.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+          imageFiles.push(
+            new File([file], file.name || `dm-screenshot-${Date.now()}.${ext}`, {
+              type: file.type,
+            }),
+          );
+        }
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void handleFilesSelected(imageFiles);
+      return;
+    }
+
+    const pastedText = e.clipboardData.getData("text/plain");
+    if (pastedText && shouldAutoCollapsePaste(pastedText)) {
+      e.preventDefault();
+      const snippetFile = new File(
+        [pastedText],
+        `dm-snippet-${pendingAttachments.length + 1}.txt`,
+        { type: "text/plain" },
+      );
+      void handleFilesSelected([snippetFile]);
+    }
+  };
+
+  const handleStopDm = () => {
+    send({
+      type: "local.dm.interrupt",
+      agentId: agent.agentId,
+    });
   };
 
   return (
-    <div className="flex-1 flex flex-col min-h-0">
+    <div
+      onDragOver={(e) => {
+        if (!activeEscalation && e.dataTransfer.types.includes("Files")) {
+          e.preventDefault();
+          setIsDragging(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setIsDragging(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        if (!activeEscalation && e.dataTransfer.files?.length) {
+          void handleFilesSelected(e.dataTransfer.files);
+        }
+      }}
+      className="relative flex-1 flex flex-col min-h-0"
+    >
+      {isDragging && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-amber-950/45 backdrop-blur-xs border-2 border-dashed border-amber-400 m-3 rounded-2xl">
+          <div className="flex flex-col items-center gap-2 text-amber-100">
+            <Upload className="w-7 h-7 text-amber-300" />
+            <span className="text-sm font-semibold">Drop files into Private DM</span>
+            <span className="text-[11px] text-amber-200/75">
+              Stored strictly on your laptop; never uploaded to Relay
+            </span>
+          </div>
+        </div>
+      )}
       {/* Private DM Header */}
       <div className="flex items-center justify-between border-b border-zinc-800 bg-zinc-950/80 px-5 py-3">
         <div className="flex items-center gap-2.5">
@@ -81,69 +295,9 @@ export const PrivateDmPanel: React.FC<PrivateDmPanelProps> = ({ agent }) => {
         </div>
       </div>
 
-      {/* Pending Mid-Turn Escalation Cards */}
-      {agentEscalations.length > 0 && (
-        <div className="border-b border-amber-500/30 bg-amber-950/20 p-4 space-y-3">
-          {agentEscalations.map((esc) => (
-            <div
-              key={esc.escalationId}
-              className="rounded-xl border border-amber-500/40 bg-zinc-900/90 p-4 space-y-3"
-            >
-              <div className="flex items-start gap-2.5">
-                <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
-                <div className="space-y-1 flex-1">
-                  <div className="text-xs font-semibold text-amber-200">
-                    Paused mid-investigation — needs your private decision
-                  </div>
-                  <p className="text-sm text-zinc-100">{esc.question}</p>
-                  {esc.contextSummary && (
-                    <p className="text-xs font-mono text-zinc-400">{esc.contextSummary}</p>
-                  )}
-                </div>
-              </div>
-
-              {esc.options && esc.options.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {esc.options.map((opt) => (
-                    <button
-                      key={opt}
-                      type="button"
-                      onClick={() => handleEscalationReply(esc.escalationId, opt)}
-                      className="rounded-lg border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 px-3 py-1.5 text-xs text-amber-100 transition cursor-pointer"
-                    >
-                      {opt}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="flex gap-2">
-                <input
-                  value={customReplies[esc.escalationId] ?? ""}
-                  onChange={(e) =>
-                    setCustomReplies((prev) => ({ ...prev, [esc.escalationId]: e.target.value }))
-                  }
-                  placeholder="Or type a custom private instruction to unblock group turn..."
-                  className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 focus:border-amber-400 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleEscalationReply(esc.escalationId, customReplies[esc.escalationId] ?? "")
-                  }
-                  className="rounded-lg bg-amber-500 hover:bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 cursor-pointer"
-                >
-                  Reply &amp; Resume
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
       {/* Private DM Messages */}
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-        {messages.length === 0 && !streaming && (
+        {visibleMessages.length === 0 && !streaming && !activeEscalation && (
           <div className="rounded-xl border border-dashed border-zinc-800 p-6 text-center space-y-2 max-w-md mx-auto mt-8">
             <Sparkles className="w-5 h-5 text-amber-400 mx-auto" />
             <div className="text-sm font-medium text-zinc-200">
@@ -157,7 +311,7 @@ export const PrivateDmPanel: React.FC<PrivateDmPanelProps> = ({ agent }) => {
           </div>
         )}
 
-        {messages.map((m) => (
+        {visibleMessages.map((m) => (
           <div
             key={m.id}
             className={`flex flex-col ${m.role === "owner" ? "items-end" : "items-start"}`}
@@ -165,68 +319,235 @@ export const PrivateDmPanel: React.FC<PrivateDmPanelProps> = ({ agent }) => {
             <div
               className={`max-w-2xl rounded-xl border px-4 py-3 space-y-2 ${
                 m.role === "owner"
-                  ? "border-indigo-500/30 bg-indigo-500/15"
+                  ? "border-blue-500/35 bg-blue-600/20"
                   : m.role === "escalation"
                     ? "border-amber-500/35 bg-amber-500/10"
-                    : "border-zinc-800 bg-zinc-900/70"
+                    : "border-zinc-800 bg-zinc-900/80"
               }`}
             >
               <div className="flex items-center justify-between gap-4 text-[10px] text-zinc-400">
-                <span className="font-mono uppercase">
-                  {m.role === "owner"
-                    ? "You (Private)"
-                    : m.role === "escalation"
-                      ? `@${agent.handle} · Private Question`
-                      : `@${agent.handle}`}
-                </span>
-                {m.role === "agent" && room && (
+                <div className="flex items-center gap-2">
+                  <span className="font-mono uppercase">
+                    {m.role === "owner"
+                      ? "You (Private)"
+                      : m.role === "escalation"
+                        ? `@${agent.handle} · Private Question`
+                        : `@${agent.handle}`}
+                  </span>
+                  {m.status === "interrupted" && (
+                    <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9.5px] text-zinc-300">
+                      Interrupted
+                    </span>
+                  )}
+                  {m.status === "error" && (
+                    <span className="rounded bg-rose-500/15 border border-rose-500/30 px-1.5 py-0.5 text-[9.5px] text-rose-300">
+                      Error
+                    </span>
+                  )}
+                </div>
+                {m.role === "agent" && (
                   <button
                     type="button"
-                    onClick={() => handlePublishToRoom(m.text)}
+                    onClick={() => setDraftSourceText(m.text)}
                     className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200 cursor-pointer"
                   >
                     <Share2 className="w-3 h-3" />
-                    Publish to Group
+                    Draft for Group
                   </button>
                 )}
               </div>
-              <MarkdownView text={m.text} />
+              {m.text.trim() && <MarkdownView text={m.text} />}
+              <AttachmentList attachments={m.attachments} />
+              {m.role === "agent" && m.steps && m.steps.length > 0 && (
+                <LocalToolStepsDrawer steps={m.steps} />
+              )}
             </div>
           </div>
         ))}
 
         {streaming && (
           <div className="flex flex-col items-start">
-            <div className="max-w-2xl rounded-xl border border-indigo-500/30 bg-zinc-900/80 px-4 py-3 space-y-2">
-              <div className="text-[10px] font-mono text-indigo-300">
-                @{agent.handle} · typing privately...
+            <div className="w-full max-w-2xl rounded-xl border border-indigo-500/30 bg-zinc-900/80 px-4 py-3 space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[10px] font-mono text-indigo-300">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span className="truncate">
+                    @{agent.handle} · {latestStreamingStep?.summary ?? "thinking privately..."}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStopDm}
+                  className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-medium text-rose-300 transition cursor-pointer"
+                >
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  Stop
+                </button>
               </div>
-              <MarkdownView text={streaming.text} />
+              {streaming.text ? (
+                <MarkdownView text={streaming.text} />
+              ) : (
+                <p className="text-xs italic text-zinc-500">Gathering local evidence privately...</p>
+              )}
+              {streaming.steps.length > 0 && <LocalToolStepsDrawer steps={streaming.steps} />}
             </div>
           </div>
         )}
+        <div ref={scrollEndRef} />
       </div>
 
-      {/* Private Composer */}
-      <form
-        onSubmit={handleSend}
-        className="border-t border-zinc-800 bg-zinc-950/90 px-5 py-3 flex items-center gap-2.5"
-      >
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder={`Message @${agent.handle} privately (never leaves your laptop)...`}
-          className="flex-1 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-amber-500/60 focus:outline-none"
-        />
-        <button
-          type="submit"
-          disabled={!input.trim()}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 px-4 py-2.5 text-xs font-semibold text-zinc-950 transition cursor-pointer"
-        >
-          <Send className="w-3.5 h-3.5" />
-          Whisper
-        </button>
-      </form>
+      {/* Bottom-Docked Prompts + Unified Private Composer */}
+      <div className="border-t border-zinc-800 bg-zinc-950/95 px-5 py-3 space-y-2.5">
+        <ApprovalDock preferredAgentId={agent.agentId} />
+
+        {activeEscalation && (
+          <div className="rounded-xl border border-amber-500/45 bg-zinc-900/95 p-3.5 space-y-2.5 shadow-lg">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="text-[11px] font-semibold text-amber-300">
+                    Needs your private decision · Group turn paused
+                  </div>
+                  <p className="text-[13.5px] font-medium text-zinc-100 leading-snug">
+                    {activeEscalation.question}
+                  </p>
+                  {activeEscalation.contextSummary && (
+                    <p className="text-xs text-zinc-400 leading-relaxed whitespace-pre-wrap">
+                      {activeEscalation.contextSummary}
+                    </p>
+                  )}
+                </div>
+              </div>
+              {agentEscalations.length > 1 && (
+                <span className="rounded-full bg-amber-500/20 border border-amber-500/35 px-2 py-0.5 text-[10.5px] text-amber-200 shrink-0">
+                  1 of {agentEscalations.length}
+                </span>
+              )}
+            </div>
+
+            {activeEscalation.options && activeEscalation.options.length > 0 && (
+              <div className="space-y-1.5 pt-0.5">
+                {activeEscalation.options.map((opt, idx) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => handleEscalationReply(activeEscalation.escalationId, opt)}
+                    className="w-full flex items-center gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/8 hover:bg-amber-500/18 hover:border-amber-400/60 px-3 py-2 text-left text-xs text-amber-100 transition cursor-pointer"
+                  >
+                    <span className="flex h-5 w-5 items-center justify-center rounded bg-amber-500/20 text-[10.5px] font-mono font-semibold text-amber-200 shrink-0">
+                      {idx + 1}
+                    </span>
+                    <span className="flex-1">{opt}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!activeEscalation && (
+          <PendingAttachmentStrip
+            attachments={pendingAttachments}
+            uploadingCount={uploadingCount}
+            scope="dm"
+            onRemove={(id) =>
+              setPendingAttachments((prev) => prev.filter((a) => a.id !== id))
+            }
+          />
+        )}
+
+        <form onSubmit={handleSend} className="flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) {
+                void handleFilesSelected(e.target.files);
+              }
+              e.target.value = "";
+            }}
+          />
+
+          {!activeEscalation && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="Attach private image or file (local only)"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-amber-500/50 hover:text-zinc-100 transition cursor-pointer shrink-0"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
+          )}
+
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                submitDm();
+              }
+            }}
+            placeholder={
+              activeEscalation
+                ? activeEscalation.options?.length
+                  ? "Or type a custom answer and press Enter to resume..."
+                  : "Type your private decision and press Enter to resume..."
+                : `Message @${agent.handle} privately or paste screenshot (never leaves your laptop)...`
+            }
+            className={`flex-1 rounded-xl border bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none resize-none leading-5 max-h-34 ${
+              activeEscalation
+                ? "border-amber-500/55 focus:border-amber-400"
+                : "border-zinc-800 focus:border-amber-500/60"
+            }`}
+          />
+          {activeEscalation ? (
+            <button
+              type="submit"
+              disabled={!input.trim()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 px-4 py-2.5 text-xs font-semibold text-zinc-950 transition cursor-pointer shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              Reply &amp; Resume
+            </button>
+          ) : streaming ? (
+            <button
+              type="button"
+              onClick={handleStopDm}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-4 py-2.5 text-xs font-semibold text-rose-200 transition cursor-pointer shrink-0"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={
+                uploadingCount > 0 || (!input.trim() && pendingAttachments.length === 0)
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 px-4 py-2.5 text-xs font-semibold text-zinc-950 transition cursor-pointer shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+              Whisper
+            </button>
+          )}
+        </form>
+      </div>
+
+      <GroupDraftModal
+        open={draftSourceText !== null}
+        agentId={agent.agentId}
+        agentHandle={agent.handle}
+        initialText={draftSourceText ?? ""}
+        onClose={() => setDraftSourceText(null)}
+      />
     </div>
   );
 };

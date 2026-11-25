@@ -15,10 +15,34 @@ export function mergeRoomTranscript(
 ): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   for (const m of messages) {
+    const parts: string[] = [];
+    if (m.replyTo) {
+      parts.push(`[Replying to ${m.replyTo.authorName}: "${m.replyTo.excerpt}"]`);
+    }
+    if (m.text.trim()) {
+      parts.push(m.text);
+    }
+    if (m.attachments && m.attachments.length > 0) {
+      for (const att of m.attachments) {
+        if (att.kind === "image") {
+          parts.push(`[Attached image: ${att.name} (${att.mimeType})]`);
+        } else if (att.kind === "text") {
+          const redactionNote =
+            att.redactedCount > 0 ? ` (${att.redactedCount} secrets redacted)` : "";
+          parts.push(
+            `[Attached text file: ${att.name}${redactionNote}]\n\`\`\`\n${att.textPreview ?? ""}\n\`\`\``,
+          );
+        } else {
+          parts.push(`[Attached file: ${att.name} (${att.mimeType}, ${att.sizeBytes} bytes)]`);
+        }
+      }
+    }
+    const combined = parts.join("\n\n").trim();
+    if (!combined) continue;
     entries.push({
       kind: m.senderKind,
       author: m.senderName,
-      text: m.text,
+      text: combined,
       createdAt: m.createdAt,
     });
   }
@@ -41,8 +65,16 @@ export function buildRoomSystemPrompt(params: {
   roomConfig: RoomConfig;
   onlineAgents: AgentCard[];
   hasPrivateEscalationTool: boolean;
+  workspacePath?: string;
 }): string {
-  const { agent, ownerDisplayName, roomConfig, onlineAgents, hasPrivateEscalationTool } = params;
+  const {
+    agent,
+    ownerDisplayName,
+    roomConfig,
+    onlineAgents,
+    hasPrivateEscalationTool,
+    workspacePath,
+  } = params;
   const peers = onlineAgents
     .filter((a) => a.agentId !== agent.agentId)
     .map((a) => `- @${a.handle} (repo: ${a.repoName}${a.repoSummary ? ` — ${a.repoSummary}` : ""})`)
@@ -51,6 +83,11 @@ export function buildRoomSystemPrompt(params: {
   const lines: string[] = [
     `You are @${agent.handle}, a local coding agent owned by ${ownerDisplayName}, participating in Cyber-Chat room "${roomConfig.name}".`,
     `Your bound repository is "${agent.repoName}"${agent.repoSummary ? ` (${agent.repoSummary})` : ""}.`,
+    ...(workspacePath
+      ? [
+          `Your local workspace root directory is "${workspacePath}". Always inspect files and run commands inside this directory.`,
+        ]
+      : []),
     "",
     "Collaboration Rules:",
     "1. Be concise, technical, and evidence-first. Always cite exact file paths, line numbers, log snippets, or minimal repro details.",

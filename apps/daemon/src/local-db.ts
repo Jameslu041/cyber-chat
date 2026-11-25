@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import type { PrivateDmMessage } from "@cyber-chat/protocol";
+import type {
+  PrivateDmMessage,
+  RecentRoomEntry,
+  SavedAgentPreset,
+} from "@cyber-chat/protocol";
 
 export interface AuditLogEntry {
   id: string;
@@ -44,6 +48,23 @@ export class LocalDaemonDb {
         accepted INTEGER NOT NULL,
         detail TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS preferences (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_presets (
+        preset_id TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS recent_rooms (
+        room_id TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        last_joined_at INTEGER NOT NULL
       );
     `);
   }
@@ -98,6 +119,57 @@ export class LocalDaemonDb {
       detail: String(r.detail),
       createdAt: Number(r.created_at),
     }));
+  }
+
+  getPreference(key: string): string | null {
+    const row = this.db
+      .prepare(`SELECT value FROM preferences WHERE key = ?`)
+      .get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  }
+
+  setPreference(key: string, value: string): void {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO preferences (key, value) VALUES (?, ?)`)
+      .run(key, value);
+  }
+
+  saveAgentPreset(preset: SavedAgentPreset): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO agent_presets (preset_id, payload_json, updated_at) VALUES (?, ?, ?)`,
+      )
+      .run(preset.presetId, JSON.stringify(preset), preset.updatedAt);
+  }
+
+  listAgentPresets(limit: number = 20): SavedAgentPreset[] {
+    const rows = this.db
+      .prepare(`SELECT payload_json FROM agent_presets ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as SavedAgentPreset);
+  }
+
+  deleteAgentPreset(presetId: string): void {
+    this.db.prepare(`DELETE FROM agent_presets WHERE preset_id = ?`).run(presetId);
+  }
+
+  saveRecentRoom(entry: RecentRoomEntry): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO recent_rooms (room_id, payload_json, last_joined_at) VALUES (?, ?, ?)`,
+      )
+      .run(entry.roomId, JSON.stringify(entry), entry.lastJoinedAt);
+  }
+
+  listRecentRooms(limit: number = 10): RecentRoomEntry[] {
+    const rows = this.db
+      .prepare(`SELECT payload_json FROM recent_rooms ORDER BY last_joined_at DESC LIMIT ?`)
+      .all(limit) as Array<{ payload_json: string }>;
+    return rows.map((r) => JSON.parse(r.payload_json) as RecentRoomEntry);
+  }
+
+  deleteRecentRoom(roomId: string): void {
+    this.db.prepare(`DELETE FROM recent_rooms WHERE room_id = ?`).run(roomId);
   }
 
   close(): void {

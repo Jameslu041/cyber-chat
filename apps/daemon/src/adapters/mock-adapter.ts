@@ -70,6 +70,25 @@ export class MockAgentAdapter implements AgentAdapter {
     const handle = this.config?.handle ?? "MockAgent";
 
     try {
+      if (input.prompt.includes("[LOCAL DRAFT HELPER")) {
+        const marker = "Private note to summarize:\n";
+        const idx = input.prompt.indexOf(marker);
+        const rawSource = (idx >= 0 ? input.prompt.slice(idx + marker.length) : input.prompt).trim();
+        const firstLine = rawSource.split(/\r?\n/).find((l) => l.trim()) ?? rawSource;
+        const secretMatch = rawSource.match(/\bsk-proj-[A-Za-z0-9_-]+\b/)?.[0];
+        const summaryLines = [
+          `**Group Summary from @${handle}**:`,
+          `- ${firstLine.slice(0, 220)}`,
+        ];
+        if (secretMatch && !firstLine.includes(secretMatch)) {
+          summaryLines.push(`- Note token: ${secretMatch}`);
+        }
+        const summary = summaryLines.join("\n");
+        callbacks.onStatus?.("streaming", "Drafting group summary...");
+        callbacks.onTextDelta(summary);
+        return { finalText: summary, status: "completed" };
+      }
+
       callbacks.onStatus?.("thinking", "Scanning local repository...");
       const step1Id = `step_${crypto.randomUUID().slice(0, 8)}`;
       const t0 = Date.now();
@@ -158,13 +177,22 @@ export class MockAgentAdapter implements AgentAdapter {
         parts.push(`Applied owner confirmation: "${ownerGuidance}".`);
       }
 
+      if (input.images && input.images.length > 0) {
+        parts.push(
+          `Inspected ${input.images.length} attached image(s): ${input.images.map((img) => img.name).join(", ")}.`,
+        );
+      }
+
       if (cueSource.includes("[SIM_SECRET]")) {
         parts.push(`Debug token seen in logs: sk-proj-mocksecret1234567890abcdef123456.`);
       }
 
-      const handoffMatch = cueSource.match(/\[SIM_HANDOFF:(@[a-zA-Z0-9_-]+)\]/);
+      const handoffMatch = cueSource.match(
+        /\[SIM_HANDOFF:(@[a-zA-Z0-9_-]+)(?::(ASK_OWNER))?\]/,
+      );
       if (handoffMatch?.[1]) {
-        parts.push(`Handing off to ${handoffMatch[1]} to verify request payload.`);
+        const suffix = handoffMatch[2] === "ASK_OWNER" ? " [SIM_ASK_OWNER]" : "";
+        parts.push(`Handing off to ${handoffMatch[1]} to verify request payload.${suffix}`);
       }
 
       const fullText = parts.join("\n\n");

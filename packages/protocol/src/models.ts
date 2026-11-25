@@ -47,6 +47,9 @@ export const AgentCardSchema = z.object({
     .max(40)
     .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/, "Handle must be alphanumeric with - or _"),
   provider: AgentProviderSchema,
+  vendor: z.string().max(64).optional(),
+  model: z.string().max(120).optional(),
+  reasoningEffort: z.string().max(32).optional(),
   repoName: z.string().min(1).max(80),
   repoSummary: z.string().max(500).default(""),
   status: AgentStatusSchema.default("idle"),
@@ -69,6 +72,29 @@ export const RoomConfigSchema = z.object({
 });
 export type RoomConfig = z.infer<typeof RoomConfigSchema>;
 
+export const AttachmentKindSchema = z.enum(["image", "text", "file"]);
+export type AttachmentKind = z.infer<typeof AttachmentKindSchema>;
+
+export const ChatAttachmentSchema = z.object({
+  id: z.string().min(4).max(80),
+  kind: AttachmentKindSchema,
+  name: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(120),
+  sizeBytes: z.number().int().min(0).max(20 * 1024 * 1024),
+  scope: z.enum(["room", "dm"]).default("room"),
+  redactedCount: z.number().int().min(0).default(0),
+  textPreview: z.string().max(4000).optional(),
+});
+export type ChatAttachment = z.infer<typeof ChatAttachmentSchema>;
+
+export const MessageReplyRefSchema = z.object({
+  targetKind: z.enum(["message", "turn"]),
+  targetId: z.string().min(1).max(120),
+  authorName: z.string().min(1).max(80),
+  excerpt: z.string().max(240),
+});
+export type MessageReplyRef = z.infer<typeof MessageReplyRefSchema>;
+
 export const ChatMessageSchema = z.object({
   id: z.string(),
   roomId: z.string(),
@@ -77,6 +103,8 @@ export const ChatMessageSchema = z.object({
   senderName: z.string(),
   text: z.string().max(20000),
   mentions: z.array(z.string()).default([]),
+  attachments: z.array(ChatAttachmentSchema).default([]),
+  replyTo: MessageReplyRefSchema.optional(),
   redactedCount: z.number().int().min(0).default(0),
   sourceDmAgentHandle: z.string().optional(),
   createdAt: z.number().int(),
@@ -108,6 +136,9 @@ export const AgentTurnRecordSchema = z.object({
   agentHandle: z.string(),
   ownerMemberId: z.string(),
   provider: AgentProviderSchema,
+  vendor: z.string().max(64).optional(),
+  model: z.string().max(120).optional(),
+  reasoningEffort: z.string().max(32).optional(),
   repoName: z.string(),
   triggeredByMessageId: z.string().optional(),
   triggerKind: z.enum(["mention", "autonomous", "steer"]),
@@ -150,9 +181,12 @@ export const PrivateDmMessageSchema = z.object({
   agentId: z.string(),
   role: z.enum(["owner", "agent", "escalation", "system"]),
   text: z.string(),
+  attachments: z.array(ChatAttachmentSchema).optional(),
   options: z.array(z.string()).optional(),
   escalationId: z.string().optional(),
   resolvedOption: z.string().optional(),
+  steps: z.array(TurnActivityStepSchema).optional(),
+  status: z.enum(["completed", "interrupted", "error"]).optional(),
   createdAt: z.number().int(),
 });
 export type PrivateDmMessage = z.infer<typeof PrivateDmMessageSchema>;
@@ -180,12 +214,26 @@ export const PrivateEscalationRequestSchema = z.object({
 });
 export type PrivateEscalationRequest = z.infer<typeof PrivateEscalationRequestSchema>;
 
+export const ProviderModelInfoSchema = z.object({
+  id: z.string(),
+  displayName: z.string(),
+  vendor: z.string(),
+  supportedEfforts: z.array(z.string()).default([]),
+  defaultEffort: z.string().optional(),
+  isDefault: z.boolean().optional(),
+});
+export type ProviderModelInfo = z.infer<typeof ProviderModelInfoSchema>;
+
 export const DetectedCliSchema = z.object({
   provider: AgentProviderSchema,
   command: z.string(),
   available: z.boolean(),
   version: z.string().optional(),
   path: z.string().optional(),
+  vendor: z.string().optional(),
+  defaultModel: z.string().optional(),
+  defaultEffort: z.string().optional(),
+  models: z.array(ProviderModelInfoSchema).optional(),
 });
 export type DetectedCli = z.infer<typeof DetectedCliSchema>;
 
@@ -196,3 +244,43 @@ export const LocalMountedAgentSchema = AgentCardSchema.extend({
   redactedEnvKeysCount: z.number().int().min(0).default(0),
 });
 export type LocalMountedAgent = z.infer<typeof LocalMountedAgentSchema>;
+
+export const SavedAgentPresetSchema = z.object({
+  presetId: z.string().min(4),
+  handle: z
+    .string()
+    .min(2)
+    .max(40)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/),
+  provider: AgentProviderSchema,
+  vendor: z.string().max(64).optional(),
+  model: z.string().max(120).optional(),
+  reasoningEffort: z.string().max(32).optional(),
+  workspacePath: z.string().min(1),
+  repoName: z.string().min(1).max(80),
+  repoSummary: z.string().max(500).default(""),
+  keywords: z.array(z.string()).default([]),
+  interruptPolicy: InterruptPolicySchema.default("owner_only"),
+  interruptAllowlist: z.array(z.string()).default([]),
+  safetyMode: SafetyModeSchema.default("read_only"),
+  envRedactionEnabled: z.boolean().default(true),
+  updatedAt: z.number().int(),
+});
+export type SavedAgentPreset = z.infer<typeof SavedAgentPresetSchema>;
+
+export const RecentRoomEntrySchema = z.object({
+  roomId: z.string().min(4),
+  roomName: z.string().min(1).max(80),
+  inviteCode: z.string().min(6),
+  relayUrl: z.string().url(),
+  displayName: z.string().min(1).max(64),
+  lastJoinedAt: z.number().int(),
+});
+export type RecentRoomEntry = z.infer<typeof RecentRoomEntrySchema>;
+
+export const DirectoryEntrySchema = z.object({
+  name: z.string(),
+  path: z.string(),
+  isGitRepo: z.boolean(),
+});
+export type DirectoryEntry = z.infer<typeof DirectoryEntrySchema>;

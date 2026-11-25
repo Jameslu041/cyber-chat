@@ -31,6 +31,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
   } = useCyberChatStore();
 
   const [copied, setCopied] = useState(false);
+  const [aclMenuAgentId, setAclMenuAgentId] = useState<string | null>(null);
 
   if (!room) return null;
 
@@ -46,9 +47,29 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
     send({ type: "local.room.config.update", speakingMode: next });
   };
 
-  const cycleAcl = (agentId: string, current: InterruptPolicy) => {
-    const next: InterruptPolicy = current === "owner_only" ? "room" : "owner_only";
-    send({ type: "local.agent.update_policy", agentId, interruptPolicy: next });
+  const setAclPolicy = (
+    agentId: string,
+    interruptPolicy: InterruptPolicy,
+    interruptAllowlist?: string[],
+  ) => {
+    send({
+      type: "local.agent.update_policy",
+      agentId,
+      interruptPolicy,
+      interruptAllowlist,
+    });
+  };
+
+  const toggleAllowlistMember = (
+    agentId: string,
+    currentAllowlist: string[],
+    targetMemberId: string,
+  ) => {
+    const exists = currentAllowlist.includes(targetMemberId);
+    const nextList = exists
+      ? currentAllowlist.filter((id) => id !== targetMemberId)
+      : [...currentAllowlist, targetMemberId];
+    setAclPolicy(agentId, "allowlist", nextList);
   };
 
   const cycleSafety = (agentId: string, current: SafetyMode) => {
@@ -191,6 +212,18 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
             {room.agents.map((ag) => {
               const isMine = ag.ownerMemberId === memberId;
               const owner = room.members.find((m) => m.memberId === ag.ownerMemberId);
+              const localMeta = isMine
+                ? mountedAgents.find((m) => m.agentId === ag.agentId)
+                : undefined;
+              const vendorLabel =
+                ag.vendor ??
+                (ag.provider === "codex"
+                  ? "OpenAI"
+                  : ag.provider === "claude"
+                    ? "Anthropic"
+                    : ag.provider === "mock"
+                      ? "Built-in"
+                      : ag.provider.toUpperCase());
               return (
                 <div
                   key={ag.agentId}
@@ -223,38 +256,152 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
                     )}
                   </div>
 
+                  <div className="flex flex-wrap items-center gap-1 text-[10px] font-mono">
+                    <span className="rounded bg-zinc-800/90 border border-zinc-700/60 px-1.5 py-0.5 text-zinc-300">
+                      {vendorLabel} · {ag.model ?? ag.provider}
+                    </span>
+                    {ag.reasoningEffort && (
+                      <span
+                        title="Reasoning effort"
+                        className="rounded bg-amber-500/10 border border-amber-500/25 px-1.5 py-0.5 text-amber-300"
+                      >
+                        ⚡ {ag.reasoningEffort}
+                      </span>
+                    )}
+                  </div>
+
                   <div className="text-[10.5px] text-zinc-500 flex items-center justify-between">
                     <span className="truncate">{ag.repoName}</span>
                     <span>by {isMine ? "You" : owner?.displayName ?? "Peer"}</span>
                   </div>
 
+                  {localMeta?.workspacePath && (
+                    <div
+                      title={localMeta.workspacePath}
+                      className="truncate rounded bg-zinc-950/70 border border-zinc-800/70 px-1.5 py-0.5 text-[10px] font-mono text-zinc-500"
+                    >
+                      📁 {localMeta.workspacePath}
+                    </div>
+                  )}
+
                   {isMine ? (
-                    <div className="flex flex-wrap gap-1.5 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => cycleAcl(ag.agentId, ag.interruptPolicy)}
-                        title="Click to toggle who can interrupt/steer this agent"
-                        className="rounded border border-zinc-700 bg-zinc-950 hover:border-indigo-500/60 px-1.5 py-0.5 text-[10px] text-zinc-300 cursor-pointer"
-                      >
-                        {ag.interruptPolicy === "owner_only" ? "🔒 Only Me" : "🌐 Room Steer"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => cycleSafety(ag.agentId, ag.safetyMode)}
-                        title="Click to toggle Read-Only vs Owner-Approved Writes"
-                        className={`rounded border px-1.5 py-0.5 text-[10px] cursor-pointer ${
-                          ag.safetyMode === "read_only"
-                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                            : "border-orange-500/40 bg-orange-500/10 text-orange-300"
-                        }`}
-                      >
-                        {ag.safetyMode === "read_only" ? "📖 Read-Only" : "✏️ Approve Writes"}
-                      </button>
+                    <div className="space-y-1.5 pt-0.5">
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAclMenuAgentId((prev) =>
+                              prev === ag.agentId ? null : ag.agentId,
+                            )
+                          }
+                          title="Configure who can interrupt/steer this agent"
+                          className={`rounded border px-1.5 py-0.5 text-[10px] cursor-pointer ${
+                            ag.interruptPolicy === "allowlist"
+                              ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200"
+                              : "border-zinc-700 bg-zinc-950 hover:border-indigo-500/60 text-zinc-300"
+                          }`}
+                        >
+                          {ag.interruptPolicy === "owner_only"
+                            ? "🔒 Only Me"
+                            : ag.interruptPolicy === "allowlist"
+                              ? `👥 Allowlist (${ag.interruptAllowlist.length})`
+                              : "🌐 Room Steer"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => cycleSafety(ag.agentId, ag.safetyMode)}
+                          title="Click to toggle Read-Only vs Owner-Approved Writes"
+                          className={`rounded border px-1.5 py-0.5 text-[10px] cursor-pointer ${
+                            ag.safetyMode === "read_only"
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                              : "border-orange-500/40 bg-orange-500/10 text-orange-300"
+                          }`}
+                        >
+                          {ag.safetyMode === "read_only" ? "📖 Read-Only" : "✏️ Approve Writes"}
+                        </button>
+                      </div>
+
+                      {aclMenuAgentId === ag.agentId && (
+                        <div className="rounded-md border border-zinc-800 bg-zinc-950 p-2 space-y-2 text-[10.5px]">
+                          <div className="grid grid-cols-3 gap-1">
+                            {(
+                              [
+                                { id: "owner_only", label: "Only Me" },
+                                { id: "allowlist", label: "Allowlist" },
+                                { id: "room", label: "Room" },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setAclPolicy(ag.agentId, opt.id)}
+                                className={`rounded px-1.5 py-1 text-center font-medium cursor-pointer ${
+                                  ag.interruptPolicy === opt.id
+                                    ? "bg-indigo-600 text-white"
+                                    : "bg-zinc-900 text-zinc-400 hover:text-zinc-200"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          {ag.interruptPolicy === "allowlist" && (
+                            <div className="space-y-1 border-t border-zinc-800/80 pt-1.5">
+                              {room.members.filter((m) => m.memberId !== memberId).length === 0 ? (
+                                <p className="text-[10px] text-zinc-500">
+                                  No other teammates in room yet.
+                                </p>
+                              ) : (
+                                room.members
+                                  .filter((m) => m.memberId !== memberId)
+                                  .map((m) => {
+                                    const checked = ag.interruptAllowlist.includes(m.memberId);
+                                    return (
+                                      <label
+                                        key={m.memberId}
+                                        className="flex items-center gap-2 rounded px-1 py-0.5 hover:bg-zinc-900 cursor-pointer text-zinc-300"
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() =>
+                                            toggleAllowlistMember(
+                                              ag.agentId,
+                                              ag.interruptAllowlist,
+                                              m.memberId,
+                                            )
+                                          }
+                                          className="rounded border-zinc-700 bg-zinc-900 accent-indigo-500"
+                                        />
+                                        <span className="truncate">{m.displayName}</span>
+                                      </label>
+                                    );
+                                  })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ) : (
-                    <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
+                    <div
+                      className={`flex items-center gap-1.5 text-[10px] ${
+                        ag.interruptPolicy === "room" ||
+                        (ag.interruptPolicy === "allowlist" &&
+                          ag.interruptAllowlist.includes(memberId))
+                          ? "text-emerald-400"
+                          : "text-zinc-500"
+                      }`}
+                    >
                       <Shield className="w-3 h-3" />
-                      {ag.interruptPolicy === "room" ? "You can stop/steer" : "Owner-locked"}
+                      {ag.interruptPolicy === "room"
+                        ? "Room can stop/steer"
+                        : ag.interruptPolicy === "allowlist"
+                          ? ag.interruptAllowlist.includes(memberId)
+                            ? "Allowlisted · you can stop/steer"
+                            : "Allowlist-restricted"
+                          : "Owner-locked"}
                     </div>
                   )}
                 </div>
