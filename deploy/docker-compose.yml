@@ -1,0 +1,50 @@
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: Dockerfile.relay
+    restart: unless-stopped
+    expose:
+      - "8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      DB_PATH: "/data/relay.db"
+      RELAY_ACCESS_TOKEN: "${RELAY_ACCESS_TOKEN:-}"
+      ATTACHMENT_TTL_HOURS: "${ATTACHMENT_TTL_HOURS:-168}"
+      ATTACHMENT_MAX_TOTAL_MB: "${ATTACHMENT_MAX_TOTAL_MB:-500}"
+    volumes:
+      - relay_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      relay:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      CYBER_CHAT_DOMAIN: "${CYBER_CHAT_DOMAIN}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  relay_data:
+  caddy_data:
+  caddy_config:

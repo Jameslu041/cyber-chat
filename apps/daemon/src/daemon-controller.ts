@@ -104,6 +104,11 @@ export interface DaemonControllerOptions {
   displayName?: string;
   dbPath?: string;
   internalToken: string;
+  autoJoin?: {
+    relayUrl: string;
+    roomId: string;
+    inviteCode: string;
+  };
   getLocalHttpUrl: () => string;
   broadcastUi: (msg: DaemonToUiMessage) => void;
 }
@@ -124,6 +129,10 @@ export class DaemonController {
   private displayName: string;
   private relayUrl: string | null = null;
   private relayStatus: RelayConnectionState = "disconnected";
+  private relayLatencyMs: number | null = null;
+  private relayReconnectAttempt = 0;
+  private relayError: string | undefined;
+  private hasJoinedCurrentSession = false;
   private detectedClis: DetectedCli[] = [];
   private room: RoomSnapshot | null = null;
   private pendingJoin: { roomId: string; inviteCode: string; displayName: string } | null = null;
@@ -139,13 +148,33 @@ export class DaemonController {
       "Developer";
 
     this.relayClient = new RelayClient(this.identity, {
-      onStateChange: (state, error) => {
+      onStateChange: (state, error, reconnectAttempt) => {
         this.relayStatus = state;
+        this.relayError = error;
+        if (reconnectAttempt !== undefined) {
+          this.relayReconnectAttempt = reconnectAttempt;
+        }
+        if (state !== "connected") {
+          this.relayLatencyMs = null;
+        }
         this.options.broadcastUi({
           type: "local.relay.status",
           relayStatus: state,
           relayUrl: this.relayUrl,
+          relayLatencyMs: this.relayLatencyMs,
+          relayReconnectAttempt: this.relayReconnectAttempt,
           error,
+        });
+      },
+      onLatency: (rttMs) => {
+        this.relayLatencyMs = rttMs;
+        this.options.broadcastUi({
+          type: "local.relay.status",
+          relayStatus: this.relayStatus,
+          relayUrl: this.relayUrl,
+          relayLatencyMs: rttMs,
+          relayReconnectAttempt: this.relayReconnectAttempt,
+          error: this.relayError,
         });
       },
       onAuthenticated: () => {
@@ -167,6 +196,14 @@ export class DaemonController {
 
   async init(): Promise<void> {
     this.detectedClis = await detectInstalledClis();
+    if (this.options.autoJoin) {
+      this.joinRoom(
+        this.options.autoJoin.relayUrl,
+        this.options.autoJoin.roomId,
+        this.options.autoJoin.inviteCode,
+        this.displayName,
+      );
+    }
   }
 
   getStateSnapshot(): Extract<DaemonToUiMessage, { type: "local.state.snapshot" }> {
@@ -178,6 +215,9 @@ export class DaemonController {
       defaultRelayUrl: this.options.defaultRelayUrl,
       relayUrl: this.relayUrl,
       relayStatus: this.relayStatus,
+      relayLatencyMs: this.relayLatencyMs,
+      relayReconnectAttempt: this.relayReconnectAttempt,
+      ...(this.relayError ? { relayError: this.relayError } : {}),
       detectedClis: this.detectedClis,
       room: this.room,
       mountedAgents: Array.from(this.agents.values()).map((a) => a.meta),
@@ -254,6 +294,11 @@ export class DaemonController {
         break;
       }
 
+      case "local.relay.reconnect": {
+        this.relayClient.reconnectNow();
+        break;
+      }
+
       case "local.room.create": {
         this.displayName = msg.displayName;
         this.db.setPreference("displayName", msg.displayName);
@@ -309,6 +354,10 @@ export class DaemonController {
           });
         }
         this.pendingJoin = null;
+        this.hasJoinedCurrentSession = false;
+        this.relayLatencyMs = null;
+        this.relayReconnectAttempt = 0;
+        this.relayError = undefined;
         this.room = null;
         this.aclGuard.clearMembers();
         this.relayClient.disconnect();
@@ -342,6 +391,10 @@ export class DaemonController {
 
       case "local.chat.send": {
         if (!this.room) return;
+        if (this.relayStatus !== "connected") {
+          this.toast("warning", "Relay is disconnected — waiting to reconnect before sending");
+          return;
+        }
         const attachments = msg.attachments ?? [];
         if (!msg.text.trim() && attachments.length === 0) return;
         // Run outbound redactor on human message too (using all mounted agents' .env secrets)
@@ -879,6 +932,10 @@ export class DaemonController {
         for (const runtime of this.agents.values()) {
           this.registerAgentToRelay(runtime.meta);
         }
+        if (this.hasJoinedCurrentSession) {
+          this.toast("success", "Reconnected to room and synced latest messages");
+        }
+        this.hasJoinedCurrentSession = true;
         break;
       }
 

@@ -15,6 +15,11 @@ import {
   verifyAuthChallenge,
   verifyControlEnvelope,
 } from "./index.js";
+import {
+  encodeInviteLink,
+  formatCliJoinCommand,
+  parseInviteInput,
+} from "@cyber-chat/protocol";
 
 describe("Ed25519 identity & zero-trust control verification", () => {
   it("generates persistent identity and verifies challenge proofs", () => {
@@ -245,5 +250,46 @@ describe("StreamingSecretRedactor & extended rules", () => {
 
     const tail = stream.flush();
     expect(tail.text).toBe("");
+  });
+});
+
+describe("Invite Link & CLI Command Codec", () => {
+  it("encodes, formats, and parses cyberchat:// links, CLI commands, and legacy tokens", () => {
+    const link = encodeInviteLink({
+      relayUrl: "wss://relay.example.com/team/ws/",
+      roomId: "rm_abc123def",
+      inviteCode: "ABCD-EFGH",
+    });
+    expect(link).toBe(
+      "cyberchat://join?relay=https%3A%2F%2Frelay.example.com%2Fteam&room=rm_abc123def&code=ABCD-EFGH",
+    );
+    expect(parseInviteInput(link)).toEqual({
+      relayUrl: "https://relay.example.com/team",
+      roomId: "rm_abc123def",
+      inviteCode: "ABCD-EFGH",
+    });
+
+    const cliCmd = formatCliJoinCommand({
+      relayUrl: "https://relay.example.com",
+      roomId: "rm_abc123def",
+      inviteCode: "ABCD-EFGH",
+    });
+    expect(cliCmd).toContain("npx cyber-chat --join");
+    expect(parseInviteInput(cliCmd)).toEqual({
+      relayUrl: "https://relay.example.com",
+      roomId: "rm_abc123def",
+      inviteCode: "ABCD-EFGH",
+    });
+
+    expect(parseInviteInput("rm_legacy12:WXYZ-1234")).toEqual({
+      roomId: "rm_legacy12",
+      inviteCode: "WXYZ-1234",
+    });
+    expect(parseInviteInput("rm_legacy12 WXYZ-1234")).toEqual({
+      roomId: "rm_legacy12",
+      inviteCode: "WXYZ-1234",
+    });
+    expect(parseInviteInput("bad")).toBeNull();
+    expect(parseInviteInput("cyberchat://join?relay=ftp://bad&room=rm_1234&code=ABCDEF")).toBeNull();
   });
 });

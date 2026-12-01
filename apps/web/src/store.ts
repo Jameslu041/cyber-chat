@@ -86,6 +86,9 @@ interface CyberChatState {
   defaultRelayUrl: string;
   relayUrl: string | null;
   relayStatus: "disconnected" | "connecting" | "connected" | "error";
+  relayLatencyMs: number | null;
+  relayReconnectAttempt: number;
+  relayError: string | null;
   detectedClis: DetectedCli[];
   room: RoomSnapshot | null;
   mountedAgents: LocalMountedAgent[];
@@ -278,6 +281,9 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
   defaultRelayUrl: "http://127.0.0.1:8787",
   relayUrl: null,
   relayStatus: "disconnected",
+  relayLatencyMs: null,
+  relayReconnectAttempt: 0,
+  relayError: null,
   detectedClis: [],
   room: null,
   mountedAgents: [],
@@ -325,6 +331,9 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
             defaultRelayUrl: msg.defaultRelayUrl,
             relayUrl: msg.relayUrl,
             relayStatus: msg.relayStatus,
+            relayLatencyMs: msg.relayLatencyMs ?? null,
+            relayReconnectAttempt: msg.relayReconnectAttempt ?? 0,
+            relayError: msg.relayError ?? null,
             detectedClis: msg.detectedClis,
             room: msg.room,
             mountedAgents: msg.mountedAgents,
@@ -335,7 +344,14 @@ export const useCyberChatStore = create<CyberChatState>((set, get) => ({
           });
           break;
         case "local.relay.status":
-          set({ relayStatus: msg.relayStatus, relayUrl: msg.relayUrl });
+          set({
+            relayStatus: msg.relayStatus,
+            relayUrl: msg.relayUrl,
+            relayLatencyMs:
+              msg.relayLatencyMs !== undefined ? msg.relayLatencyMs : null,
+            relayReconnectAttempt: msg.relayReconnectAttempt ?? 0,
+            relayError: msg.error ?? null,
+          });
           break;
         case "local.relay.event": {
           const ev = msg.event;

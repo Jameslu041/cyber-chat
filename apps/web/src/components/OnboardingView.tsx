@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Shield, Terminal, Users, ArrowRight, Sparkles, Plus, Clock, X } from "lucide-react";
-import type { RecentRoomEntry, SavedAgentPreset } from "@cyber-chat/protocol";
+import {
+  parseInviteInput,
+  type RecentRoomEntry,
+  type SavedAgentPreset,
+} from "@cyber-chat/protocol";
 import { useCyberChatStore } from "../store";
 
 export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
@@ -24,12 +28,15 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
   const [roomName, setRoomName] = useState("Bug Triage Room");
   const [inviteInput, setInviteInput] = useState("");
   const [speakingMode, setSpeakingMode] = useState<"mention_only" | "autonomous">("mention_only");
+  const [joinError, setJoinError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!nameDirtyRef.current && displayName) {
       setName(displayName);
     }
   }, [displayName]);
+
+  const parsedInvitePreview = parseInviteInput(inviteInput);
 
   const unmountedPresets = savedPresets.filter(
     (p) =>
@@ -82,17 +89,18 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
       return;
     }
 
-    // Parse "roomId:inviteCode" or "roomId inviteCode"
-    const cleaned = inviteInput.trim();
-    const sep = cleaned.includes(":") ? ":" : /\s+/;
-    const [roomId, inviteCode] = cleaned.split(sep).map((s) => s.trim());
-    if (!roomId || !inviteCode) return;
+    const parsed = parseInviteInput(inviteInput);
+    if (!parsed) {
+      setJoinError('Invalid invite format. Paste a "cyberchat://join?..." link, CLI command, or "roomId:CODE".');
+      return;
+    }
+    setJoinError(null);
 
     send({
       type: "local.room.join",
-      relayUrl: relayUrl.trim(),
-      roomId,
-      inviteCode,
+      relayUrl: (parsed.relayUrl ?? relayUrl).trim(),
+      roomId: parsed.roomId,
+      inviteCode: parsed.inviteCode,
       displayName: name.trim() || "Developer",
     });
   };
@@ -300,15 +308,31 @@ export const OnboardingView: React.FC<{ onOpenMountModal: () => void }> = ({
           ) : (
             <label className="space-y-1.5 block">
               <span className="text-xs font-medium text-zinc-400">
-                Room Invite Token (<code className="text-zinc-300">roomId:INVITE-CODE</code>)
+                Invite Link, CLI Command, or Token (
+                <code className="text-zinc-300">cyberchat://join?...</code> or{" "}
+                <code className="text-zinc-300">roomId:CODE</code>)
               </span>
               <input
                 value={inviteInput}
-                onChange={(e) => setInviteInput(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setInviteInput(val);
+                  setJoinError(null);
+                  const parsed = parseInviteInput(val);
+                  if (parsed?.relayUrl) {
+                    setRelayUrl(parsed.relayUrl);
+                  }
+                }}
                 required
-                placeholder="rm_a1b2c3d4e5f6:ABCD-EFGH"
+                placeholder="cyberchat://join?relay=https://...&room=rm_...&code=ABCD-EFGH"
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm font-mono text-zinc-100 focus:border-indigo-500 focus:outline-none"
               />
+              {parsedInvitePreview?.relayUrl && (
+                <p className="text-[11px] text-emerald-300 font-mono">
+                  Detected relay: {parsedInvitePreview.relayUrl} · room {parsedInvitePreview.roomId}
+                </p>
+              )}
+              {joinError && <p className="text-[11px] text-rose-400">{joinError}</p>}
             </label>
           )}
 

@@ -10,6 +10,7 @@ import {
   CornerUpLeft,
   Terminal,
   Upload,
+  RefreshCw,
 } from "lucide-react";
 import type { ChatAttachment, MessageReplyRef } from "@cyber-chat/protocol";
 import { useCyberChatStore } from "./store";
@@ -42,6 +43,11 @@ export const App: React.FC = () => {
   const {
     daemonConnected,
     daemonError,
+    relayUrl,
+    relayStatus,
+    relayLatencyMs,
+    relayReconnectAttempt,
+    relayError,
     room,
     memberId,
     mountedAgents,
@@ -266,6 +272,10 @@ export const App: React.FC = () => {
       }
     }
     if (!composerText.trim() && pendingAttachments.length === 0) return;
+    if (relayStatus !== "connected") {
+      pushToast("warning", "Relay is offline — waiting to reconnect before sending");
+      return;
+    }
     isNearBottomRef.current = true;
     send({
       type: "local.chat.send",
@@ -470,17 +480,73 @@ export const App: React.FC = () => {
                 </div>
               )}
               {/* Top Bar */}
-              <header className="flex items-center justify-between border-b border-zinc-800 bg-zinc-950/80 px-5 py-3">
-                <div className="flex items-center gap-3">
-                  <span className="text-sm font-semibold text-zinc-100"># {room.config.name}</span>
+              <header className="flex items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950/80 px-5 py-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="text-sm font-semibold text-zinc-100 truncate">
+                    # {room.config.name}
+                  </span>
                   {room.activeFloor && (
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 px-2.5 py-0.5 text-[11px] text-indigo-300">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 px-2.5 py-0.5 text-[11px] text-indigo-300 shrink-0">
                       <span className="h-1.5 w-1.5 rounded-full bg-indigo-400 animate-pulse" />
                       Floor: @{room.activeFloor.agentHandle}
                     </span>
                   )}
                 </div>
+
+                <div
+                  title={relayError ? `${relayUrl ?? ""} (${relayError})` : relayUrl ?? ""}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 text-[11px] shrink-0"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      relayStatus === "connected"
+                        ? "bg-emerald-400"
+                        : relayStatus === "connecting"
+                          ? "bg-amber-400 animate-pulse"
+                          : "bg-rose-400"
+                    }`}
+                  />
+                  <span className="text-zinc-300">
+                    {relayStatus === "connected"
+                      ? "Connected"
+                      : relayStatus === "connecting"
+                        ? "Reconnecting..."
+                        : "Offline"}
+                  </span>
+                  {relayStatus === "connected" && relayLatencyMs !== null && (
+                    <span
+                      className={`font-mono ${
+                        relayLatencyMs < 150
+                          ? "text-emerald-400"
+                          : relayLatencyMs < 400
+                            ? "text-amber-300"
+                            : "text-rose-300"
+                      }`}
+                    >
+                      {relayLatencyMs}ms
+                    </span>
+                  )}
+                </div>
               </header>
+
+              {/* Relay Reconnect Banner */}
+              {relayStatus !== "connected" && (
+                <div className="flex items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-950/35 px-5 py-2 text-xs text-rose-200">
+                  <span className="truncate">
+                    Connection to Relay interrupted
+                    {relayReconnectAttempt > 0 ? ` (retry #${relayReconnectAttempt})` : ""} — your
+                    draft is safe and Private DM remains available.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => send({ type: "local.relay.reconnect" })}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-400/40 bg-rose-500/20 hover:bg-rose-500/30 px-2.5 py-1 text-[11px] font-semibold text-rose-100 transition cursor-pointer shrink-0"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Reconnect Now
+                  </button>
+                </div>
+              )}
 
               {/* Circuit Breaker Banner */}
               {room.circuitState === "open" && (
@@ -828,8 +894,14 @@ export const App: React.FC = () => {
                   <button
                     type="submit"
                     disabled={
+                      relayStatus !== "connected" ||
                       uploadingCount > 0 ||
                       (!composerText.trim() && pendingAttachments.length === 0)
+                    }
+                    title={
+                      relayStatus !== "connected"
+                        ? "Waiting for Relay connection..."
+                        : "Send message"
                     }
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 px-4 py-2.5 text-xs font-semibold text-white transition cursor-pointer shrink-0"
                   >

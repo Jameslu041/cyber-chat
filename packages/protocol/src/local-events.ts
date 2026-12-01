@@ -161,6 +161,9 @@ export const UiToDaemonMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("local.cli.detect"),
   }),
+  z.object({
+    type: z.literal("local.relay.reconnect"),
+  }),
 ]);
 export type UiToDaemonMessage = z.infer<typeof UiToDaemonMessageSchema>;
 
@@ -173,6 +176,9 @@ export const DaemonToUiMessageSchema = z.discriminatedUnion("type", [
     defaultRelayUrl: z.string(),
     relayUrl: z.string().nullable(),
     relayStatus: z.enum(["disconnected", "connecting", "connected", "error"]),
+    relayLatencyMs: z.number().int().min(0).nullable().optional(),
+    relayReconnectAttempt: z.number().int().min(0).optional(),
+    relayError: z.string().optional(),
     detectedClis: z.array(DetectedCliSchema),
     room: RoomSnapshotSchema.nullable(),
     mountedAgents: z.array(LocalMountedAgentSchema),
@@ -185,6 +191,8 @@ export const DaemonToUiMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("local.relay.status"),
     relayStatus: z.enum(["disconnected", "connecting", "connected", "error"]),
     relayUrl: z.string().nullable(),
+    relayLatencyMs: z.number().int().min(0).nullable().optional(),
+    relayReconnectAttempt: z.number().int().min(0).optional(),
     error: z.string().optional(),
   }),
   z.object({

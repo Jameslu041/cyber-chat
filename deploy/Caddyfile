@@ -1,0 +1,7 @@
+{$CYBER_CHAT_DOMAIN} {
+	encode gzip
+
+	reverse_proxy relay:8787 {
+		flush_interval -1
+	}
+}

@@ -10,7 +10,12 @@ import { signAuthChallenge, type LocalIdentity } from "@cyber-chat/core";
 export type RelayConnectionState = "disconnected" | "connecting" | "connected" | "error";
 
 export interface RelayClientHooks {
-  onStateChange: (state: RelayConnectionState, error?: string) => void;
+  onStateChange: (
+    state: RelayConnectionState,
+    error?: string,
+    reconnectAttempt?: number,
+  ) => void;
+  onLatency?: (rttMs: number | null) => void;
   onMessage: (msg: RelayToDaemonMessage) => void;
   onAuthenticated: () => void;
 }
@@ -87,7 +92,25 @@ export class RelayClient {
       this.ws.close();
       this.ws = null;
     }
-    this.setState("disconnected");
+    this.hooks.onLatency?.(null);
+    this.setState("disconnected", undefined, 0);
+  }
+
+  reconnectNow(): void {
+    if (!this.currentWsUrl || this.manualClose) return;
+    this.stopHeartbeat();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.removeAllListeners();
+      this.ws.terminate();
+      this.ws = null;
+    }
+    this.reconnectAttempts = 0;
+    this.hooks.onLatency?.(null);
+    this.openSocket();
   }
 
   send(msg: DaemonToRelayMessage): boolean {
@@ -101,7 +124,7 @@ export class RelayClient {
   private openSocket(): void {
     if (!this.currentWsUrl) return;
     this.stopHeartbeat();
-    this.setState("connecting");
+    this.setState("connecting", undefined, this.reconnectAttempts);
     const ws = new WebSocket(this.currentWsUrl);
     this.ws = ws;
 
@@ -118,6 +141,8 @@ export class RelayClient {
         }
 
         if (msg.type === "pong") {
+          const rtt = Math.max(0, Date.now() - msg.ts);
+          this.hooks.onLatency?.(rtt);
           return;
         }
 
@@ -133,8 +158,9 @@ export class RelayClient {
 
         if (msg.type === "auth.ok") {
           this.reconnectAttempts = 0;
-          this.setState("connected");
+          this.setState("connected", undefined, 0);
           this.startHeartbeat(ws);
+          this.send({ v: PROTOCOL_VERSION, type: "ping", ts: Date.now() });
           this.hooks.onAuthenticated();
           return;
         }
@@ -146,7 +172,7 @@ export class RelayClient {
     });
 
     ws.on("error", (err) => {
-      this.setState("error", err.message);
+      this.setState("error", err.message, this.reconnectAttempts);
     });
 
     ws.on("close", () => {
@@ -154,13 +180,15 @@ export class RelayClient {
         this.ws = null;
         this.stopHeartbeat();
       }
+      this.hooks.onLatency?.(null);
       if (this.manualClose) {
-        this.setState("disconnected");
+        this.setState("disconnected", undefined, 0);
         return;
       }
-      this.setState("disconnected");
+      const nextAttempt = this.reconnectAttempts + 1;
       const delayMs = Math.min(10_000, 500 * 2 ** this.reconnectAttempts);
-      this.reconnectAttempts += 1;
+      this.reconnectAttempts = nextAttempt;
+      this.setState("disconnected", undefined, nextAttempt);
       this.reconnectTimer = setTimeout(() => {
         this.openSocket();
       }, delayMs);
@@ -197,8 +225,12 @@ export class RelayClient {
     }
   }
 
-  private setState(next: RelayConnectionState, error?: string): void {
+  private setState(
+    next: RelayConnectionState,
+    error?: string,
+    reconnectAttempt?: number,
+  ): void {
     this.state = next;
-    this.hooks.onStateChange(next, error);
+    this.hooks.onStateChange(next, error, reconnectAttempt);
   }
 }

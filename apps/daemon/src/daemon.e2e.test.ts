@@ -3,7 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import type { ChatAttachment, DaemonToUiMessage, UiToDaemonMessage } from "@cyber-chat/protocol";
+import {
+  encodeInviteLink,
+  parseInviteInput,
+  type ChatAttachment,
+  type DaemonToUiMessage,
+  type RoomConfig,
+  type UiToDaemonMessage,
+} from "@cyber-chat/protocol";
 import { generateIdentity } from "@cyber-chat/core";
 import { startRelayServer, type RelayServerInstance } from "../../relay/src/server.js";
 import { isReadOnlyShellCommand, isSensitiveFilePath } from "./adapters/types.js";
@@ -1315,5 +1322,165 @@ describe("Multi-Daemon E2E: Relay + Alice Daemon + Bob Daemon", () => {
     const dmAttEnd = await aliceUi.waitFor("local.dm.turn.end", undefined, aliceIdxDmAtt);
     expect(dmAttEnd.finalText).toContain("Inspected 1 attached image(s): private-diagram.png");
     expect(bobUi.events.length).toBe(bobEventsBeforeDmAtt);
+  });
+
+  it("auto-joins via one-string invite link, tracks RTT latency, guards offline sends, and resyncs missed messages + mounted agents on reconnect", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyber-chat-reconnect-"));
+    try {
+      const relayDbPath = path.join(tmpDir, "relay.db");
+      relay = await startRelayServer({ host: "127.0.0.1", port: 0, dbPath: relayDbPath });
+      const relayPort = relay.port;
+
+      aliceDaemon = await startLocalDaemon({
+        port: 0,
+        defaultRelayUrl: relay.httpUrl,
+        displayName: "Alice",
+        identity: generateIdentity(),
+        dbPath: ":memory:",
+      });
+      const aliceUi = await connectUi(aliceDaemon.wsUrl);
+      uis.push(aliceUi);
+
+      aliceUi.send({
+        type: "local.room.create",
+        relayUrl: relay.httpUrl,
+        roomName: "Remote Recovery Room",
+        displayName: "Alice",
+        speakingMode: "mention_only",
+        maxAgentOnlyTurns: 5,
+      });
+      const aliceSnap = await aliceUi.waitFor(
+        "local.relay.event",
+        (m) => m.event.type === "room.snapshot",
+      );
+      const roomCfg: RoomConfig =
+        aliceSnap.event.type === "room.snapshot"
+          ? aliceSnap.event.snapshot.config
+          : (() => {
+              throw new Error("Missing room snapshot");
+            })();
+
+      // Encode one-string invite link and parse it as remote teammate Bob would via --join
+      const inviteLink = encodeInviteLink({
+        relayUrl: relay.httpUrl,
+        roomId: roomCfg.roomId,
+        inviteCode: roomCfg.inviteCode,
+      });
+      const parsed = parseInviteInput(inviteLink);
+      expect(parsed?.relayUrl).toBe(relay.httpUrl);
+
+      bobDaemon = await startLocalDaemon({
+        port: 0,
+        defaultRelayUrl: relay.httpUrl,
+        displayName: "Bob",
+        identity: generateIdentity(),
+        dbPath: ":memory:",
+        autoJoin: {
+          relayUrl: parsed!.relayUrl!,
+          roomId: parsed!.roomId,
+          inviteCode: parsed!.inviteCode,
+        },
+      });
+      const bobUi = await connectUi(bobDaemon.wsUrl);
+      uis.push(bobUi);
+
+      await bobUi.waitFor("local.relay.event", (m) => m.event.type === "room.snapshot");
+      const rttEvt = await bobUi.waitFor(
+        "local.relay.status",
+        (m) => m.relayStatus === "connected" && typeof m.relayLatencyMs === "number",
+      );
+      expect(rttEvt.relayLatencyMs).toBeGreaterThanOrEqual(0);
+
+      // Bob mounts an agent
+      bobUi.send({
+        type: "local.agent.mount",
+        handle: "Bob-Remote",
+        provider: "mock",
+        workspacePath: process.cwd(),
+        repoName: "remote-ui",
+        repoSummary: "Remote UI",
+        keywords: ["ui"],
+        interruptPolicy: "owner_only",
+        interruptAllowlist: [],
+        safetyMode: "read_only",
+        envRedactionEnabled: true,
+      });
+      await aliceUi.waitFor(
+        "local.relay.event",
+        (m) => m.event.type === "agent.registered" && m.event.agent.handle === "Bob-Remote",
+      );
+
+      // Simulate Relay outage: shut down Relay -> both transition offline
+      const bobIdxOffline = bobUi.events.length;
+      const aliceIdxOffline = aliceUi.events.length;
+      await relay.close();
+      relay = null;
+
+      await bobUi.waitFor(
+        "local.relay.status",
+        (m) => m.relayStatus === "disconnected",
+        bobIdxOffline,
+      );
+
+      // Sending while disconnected shows warning toast instead of silently dropping
+      bobUi.send({ type: "local.chat.send", text: "Should warn while offline" });
+      const offlineToast = await bobUi.waitFor(
+        "local.toast",
+        (t) => t.level === "warning" && t.message.includes("disconnected"),
+        bobIdxOffline,
+      );
+      expect(offlineToast.level).toBe("warning");
+
+      // Restart Relay on same port backed by persistent SQLite DB
+      relay = await startRelayServer({
+        host: "127.0.0.1",
+        port: relayPort,
+        dbPath: relayDbPath,
+      });
+
+      // Alice reconnects first and sends a message while Bob is still reconnecting
+      aliceUi.send({ type: "local.relay.reconnect" });
+      await aliceUi.waitFor(
+        "local.relay.event",
+        (m) => m.event.type === "room.snapshot",
+        aliceIdxOffline,
+      );
+      aliceUi.send({
+        type: "local.chat.send",
+        text: "Missed while Bob was reconnecting",
+      });
+      await aliceUi.waitFor(
+        "local.relay.event",
+        (m) =>
+          m.event.type === "chat.message" &&
+          m.event.message.text === "Missed while Bob was reconnecting",
+        aliceIdxOffline,
+      );
+
+      // Bob triggers Reconnect Now -> receives snapshot with missed message AND re-registers @Bob-Remote
+      bobUi.send({ type: "local.relay.reconnect" });
+      const recoverySnap = await bobUi.waitFor(
+        "local.relay.event",
+        (m) => m.event.type === "room.snapshot",
+        bobIdxOffline,
+      );
+      expect(recoverySnap.event.type).toBe("room.snapshot");
+      if (recoverySnap.event.type === "room.snapshot") {
+        expect(
+          recoverySnap.event.snapshot.messages.some(
+            (m) => m.text === "Missed while Bob was reconnecting",
+          ),
+        ).toBe(true);
+      }
+
+      const reRegEvt = await aliceUi.waitFor(
+        "local.relay.event",
+        (m) => m.event.type === "agent.registered" && m.event.agent.handle === "Bob-Remote",
+        aliceIdxOffline,
+      );
+      expect(reRegEvt.event.type).toBe("agent.registered");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

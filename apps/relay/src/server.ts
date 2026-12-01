@@ -31,6 +31,9 @@ export interface RelayServerOptions {
   accessToken?: string;
   floorTimeoutMs?: number;
   mentionOrderWindowMs?: number;
+  attachmentTtlMs?: number;
+  attachmentMaxTotalBytes?: number;
+  attachmentCleanupIntervalMs?: number;
 }
 
 export interface RelayServerInstance {
@@ -119,8 +122,13 @@ export async function startRelayServer(
 ): Promise<RelayServerInstance> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8787;
+  const startedAt = Date.now();
   const store = options.store ?? new SqliteRoomStore(options.dbPath ?? ":memory:");
-  const attachmentStore = new RelayAttachmentStore(options.dbPath);
+  const attachmentStore = new RelayAttachmentStore(options.dbPath, {
+    ttlMs: options.attachmentTtlMs,
+    maxTotalBytes: options.attachmentMaxTotalBytes,
+    cleanupIntervalMs: options.attachmentCleanupIntervalMs,
+  });
   const accessToken = options.accessToken?.trim() || undefined;
   const rooms = new Map<string, RoomCoordinator>();
 
@@ -144,7 +152,14 @@ export async function startRelayServer(
     }
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     if (req.method === "GET" && url.pathname === "/api/health") {
-      sendJson(res, 200, { ok: true, activeRooms: rooms.size });
+      const attStats = attachmentStore.stats();
+      sendJson(res, 200, {
+        ok: true,
+        activeRooms: rooms.size,
+        attachmentCount: attStats.count,
+        attachmentBytes: attStats.totalBytes,
+        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+      });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/rooms") {

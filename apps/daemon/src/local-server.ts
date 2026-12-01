@@ -17,6 +17,11 @@ export interface LocalDaemonOptions {
   identityPath?: string;
   dbPath?: string;
   webDistDir?: string;
+  autoJoin?: {
+    relayUrl: string;
+    roomId: string;
+    inviteCode: string;
+  };
 }
 
 export interface LocalDaemonInstance {
@@ -122,6 +127,7 @@ export async function startLocalDaemon(
     displayName: options.displayName,
     dbPath: options.dbPath,
     internalToken,
+    autoJoin: options.autoJoin,
     getLocalHttpUrl: () => localHttpUrl,
     broadcastUi,
   });

@@ -11,8 +11,14 @@ import {
   LogOut,
   Play,
   Trash2,
+  Terminal,
 } from "lucide-react";
-import type { InterruptPolicy, SafetyMode } from "@cyber-chat/protocol";
+import {
+  encodeInviteLink,
+  formatCliJoinCommand,
+  type InterruptPolicy,
+  type SafetyMode,
+} from "@cyber-chat/protocol";
 import { useCyberChatStore } from "../store";
 
 interface SidebarProps {
@@ -22,6 +28,8 @@ interface SidebarProps {
 export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
   const {
     room,
+    relayUrl,
+    defaultRelayUrl,
     memberId,
     mountedAgents,
     pendingEscalations,
@@ -30,16 +38,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
     send,
   } = useCyberChatStore();
 
-  const [copied, setCopied] = useState(false);
+  const [copiedMode, setCopiedMode] = useState<"link" | "cli" | null>(null);
   const [aclMenuAgentId, setAclMenuAgentId] = useState<string | null>(null);
 
   if (!room) return null;
 
-  const inviteToken = `${room.config.roomId}:${room.config.inviteCode}`;
-  const copyInvite = async () => {
-    await navigator.clipboard.writeText(inviteToken);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+  const effectiveRelay = relayUrl || defaultRelayUrl;
+  const inviteLink = encodeInviteLink({
+    relayUrl: effectiveRelay,
+    roomId: room.config.roomId,
+    inviteCode: room.config.inviteCode,
+  });
+  const cliCommand = formatCliJoinCommand({
+    relayUrl: effectiveRelay,
+    roomId: room.config.roomId,
+    inviteCode: room.config.inviteCode,
+  });
+
+  const copyInvite = async (mode: "link" | "cli") => {
+    await navigator.clipboard.writeText(mode === "cli" ? cliCommand : inviteLink);
+    setCopiedMode(mode);
+    setTimeout(() => setCopiedMode(null), 2000);
   };
 
   const toggleSpeakingMode = () => {
@@ -84,19 +103,34 @@ export const Sidebar: React.FC<SidebarProps> = ({ onOpenMountModal }) => {
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <h1 className="text-sm font-semibold text-zinc-100 truncate">{room.config.name}</h1>
-            <button
-              type="button"
-              onClick={copyInvite}
-              title="Copy roomId:inviteCode to share with teammates"
-              className="mt-1 inline-flex items-center gap-1.5 rounded bg-zinc-900 border border-zinc-800 hover:border-zinc-700 px-2 py-0.5 text-[10.5px] font-mono text-zinc-400 hover:text-zinc-200 cursor-pointer"
-            >
-              {copied ? (
-                <Check className="w-3 h-3 text-emerald-400" />
-              ) : (
-                <Copy className="w-3 h-3" />
-              )}
-              {copied ? "Invite copied!" : room.config.inviteCode}
-            </button>
+            <div className="mt-1 flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => void copyInvite("link")}
+                title={`Copy one-string invite link (${room.config.roomId}:${room.config.inviteCode})`}
+                className="inline-flex items-center gap-1.5 rounded bg-zinc-900 border border-zinc-800 hover:border-indigo-500/50 px-2 py-0.5 text-[10.5px] font-mono text-zinc-300 hover:text-zinc-100 cursor-pointer"
+              >
+                {copiedMode === "link" ? (
+                  <Check className="w-3 h-3 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                {copiedMode === "link" ? "Invite link copied!" : room.config.inviteCode}
+              </button>
+              <button
+                type="button"
+                onClick={() => void copyInvite("cli")}
+                title="Copy npx cyber-chat --join command for remote teammates"
+                className="inline-flex items-center gap-1 rounded bg-zinc-900 border border-zinc-800 hover:border-indigo-500/50 px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 hover:text-indigo-200 cursor-pointer"
+              >
+                {copiedMode === "cli" ? (
+                  <Check className="w-3 h-3 text-emerald-400" />
+                ) : (
+                  <Terminal className="w-3 h-3" />
+                )}
+                {copiedMode === "cli" ? "Copied" : "CLI"}
+              </button>
+            </div>
           </div>
           <button
             type="button"

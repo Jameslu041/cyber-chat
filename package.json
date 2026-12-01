@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @cyber-chat/protocol build && pnpm --filter @cyber-chat/core build && pnpm --filter @cyber-chat/relay build && pnpm --filter @cyber-chat/web build && pnpm --filter @cyber-chat/daemon build",
+    "pack:client": "pnpm build && node scripts/pack-client.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest",

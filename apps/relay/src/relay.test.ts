@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import {
@@ -8,6 +11,7 @@ import {
   type RoomConfig,
 } from "@cyber-chat/protocol";
 import { generateIdentity, signAuthChallenge, signControlEnvelope } from "@cyber-chat/core";
+import { RelayAttachmentStore } from "./attachment-store.js";
 import { startRelayServer, type RelayServerInstance } from "./server.js";
 
 class TestWsClient {
@@ -799,5 +803,97 @@ describe("RelayServer", () => {
 
     alice.client.close();
     bob.client.close();
+  });
+
+  it("evicts expired and over-quota attachments and exposes attachment stats on /api/health", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyber-chat-att-store-"));
+    try {
+      const now = Date.now();
+      const attStore = new RelayAttachmentStore(path.join(tmpDir, "relay.db"), {
+        ttlMs: 5000,
+        maxTotalBytes: 20,
+        cleanupIntervalMs: 0,
+      });
+
+      const oldAtt = attStore.save({
+        roomId: "rm_test1",
+        name: "old.txt",
+        mimeType: "text/plain",
+        kind: "text",
+        data: Buffer.from("0123456789"), // 10 bytes
+        createdAt: now - 10_000,
+      });
+      const recentAtt = attStore.save({
+        roomId: "rm_test1",
+        name: "recent.txt",
+        mimeType: "text/plain",
+        kind: "text",
+        data: Buffer.from("abcdefghij"), // 10 bytes
+        createdAt: now - 200,
+      });
+      // Expired item (>5s old) returns null immediately
+      expect(attStore.get("rm_test1", oldAtt.id, now)).toBeNull();
+      expect(attStore.get("rm_test1", recentAtt.id, now)?.data.toString()).toBe("abcdefghij");
+
+      // Quota eviction: recent (10) + mid (10) = 20, then newest (12) exceeds 20 -> evicts oldest entries
+      const midAtt = attStore.save({
+        roomId: "rm_test1",
+        name: "mid.txt",
+        mimeType: "text/plain",
+        kind: "text",
+        data: Buffer.from("1111111111"), // 10 bytes
+        createdAt: now - 100,
+      });
+      const newestAtt = attStore.save({
+        roomId: "rm_test1",
+        name: "newest.txt",
+        mimeType: "text/plain",
+        kind: "text",
+        data: Buffer.from("222222222222"), // 12 bytes -> triggers quota cleanup
+        createdAt: now,
+      });
+      expect(attStore.get("rm_test1", recentAtt.id, now)).toBeNull();
+      expect(attStore.get("rm_test1", midAtt.id, now)).toBeNull();
+      expect(attStore.get("rm_test1", newestAtt.id, now)?.data.toString()).toBe("222222222222");
+      expect(attStore.stats().totalBytes).toBeLessThanOrEqual(20);
+      attStore.close();
+
+      server = await startRelayServer({
+        host: "127.0.0.1",
+        port: 0,
+        dbPath: ":memory:",
+        attachmentCleanupIntervalMs: 0,
+      });
+      const createRes = await fetch(`${server.httpUrl}/api/rooms`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Health Room" }),
+      });
+      const { room } = (await createRes.json()) as { room: RoomConfig };
+      await fetch(`${server.httpUrl}/api/rooms/${room.roomId}/attachments`, {
+        method: "POST",
+        headers: {
+          "content-type": "text/plain",
+          "x-room-invite-code": room.inviteCode,
+          "x-file-name": "note.txt",
+          "x-attachment-kind": "text",
+        },
+        body: "hello",
+      });
+      const healthRes = await fetch(`${server.httpUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as {
+        ok: boolean;
+        attachmentCount: number;
+        attachmentBytes: number;
+        uptimeSec: number;
+      };
+      expect(health.ok).toBe(true);
+      expect(health.attachmentCount).toBe(1);
+      expect(health.attachmentBytes).toBe(5);
+      expect(typeof health.uptimeSec).toBe("number");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
