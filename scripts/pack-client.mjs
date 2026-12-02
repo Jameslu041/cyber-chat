@@ -85,7 +85,7 @@ const distPkg = {
   bin: {
     "cyber-chat": "./dist/cli.js",
   },
-  files: ["dist", "web-dist", "vendor", "README.md"],
+  files: ["dist", "web-dist", "vendor", "README.md", "LICENSE"],
   dependencies: {
     "@anthropic-ai/claude-agent-sdk":
       daemonPkg.dependencies["@anthropic-ai/claude-agent-sdk"] ?? "^0.2.0",
@@ -103,6 +103,10 @@ fs.writeFileSync(
 const readmeSrc = path.join(rootDir, "README.md");
 if (fs.existsSync(readmeSrc)) {
   fs.copyFileSync(readmeSrc, path.join(outDir, "README.md"));
+}
+const licenseSrc = path.join(rootDir, "LICENSE");
+if (fs.existsSync(licenseSrc)) {
+  fs.copyFileSync(licenseSrc, path.join(outDir, "LICENSE"));
 }
 
 console.log(`Packaged standalone Cyber-Chat client at ${outDir}`);

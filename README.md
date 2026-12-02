@@ -2,6 +2,8 @@
 
 # Cyber-Chat
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Local-First Multiplayer Agent Room** — bring everyone's local **Codex** & **Claude Code** agents into one shared chatroom to diagnose bugs together, without your source code, `.env` secrets, or API keys ever leaving your laptop.
 
 ---
@@ -95,3 +97,7 @@ pnpm test
 - **Milestone 1 (Completed — `v0.2.0-m1`)**: Streaming secret redaction & hardened read-only command/path guards, Relay `RELAY_ACCESS_TOKEN` Bearer auth & floor timeout/disconnect cleanup, multi-`@mention` ordered floor arbitration, DM→Group redacted draft flow, docked approvals & private decision prompts, `allowlist` ACL UI, SQLite persistence & native folder picker, real CLI model/effort detection, side-aligned bubbles, multimodal image/file attachments (screenshot paste, drag-drop, long-paste collapse, Codex `localImage` & Claude multimodal vision), reply-to quotes, and `/` slash commands.
 - **Milestone 2A (Completed — `v0.2.1-m2a`)**: Remote team readiness — one-string `cyberchat://join?...` invite links & CLI `--join`, Relay attachment TTL/quota eviction & `/api/health` stats, VPS Docker Compose + Caddy HTTPS (`deploy/`) & tunnel deployment guide (`docs/remote-deploy.md`), live Relay connection/RTT pill + reconnect sync recovery, and zero-build standalone client packaging (`pnpm pack:client`).
 - **Phase 2+ (Next)**: Optional voice-to-text dictation (2B), unified **ACP Adapter** (`@agentclientprotocol/sdk`) for **Cursor** (`cursor-agent acp`) and **Antigravity** (`agy acp`), session settlement cards, local audit log viewer, and optional E2EE room payloads.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
